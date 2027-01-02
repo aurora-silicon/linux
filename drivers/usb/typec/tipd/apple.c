@@ -909,6 +909,7 @@ static void cd321x_update_work(struct work_struct *work)
 	struct typec_thunderbolt_switch_data tbt_switch_data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_OFF,
 	};
+	bool keep_host;
 	bool display_busy, held = false;
 	int ret;
 
@@ -1175,10 +1176,10 @@ static void cd321x_update_work(struct work_struct *work)
 	}
 	ret = cd321x_typec_update_mode(tps, &st, &display_busy, &held);
 	/*
-	 * A provider failed the change with the role kept: stop the role and set the mode
-	 * again, as for any other mode change.
+	 * A peripheral may retry with its role stopped. Never do this
+	 * to a host: a disk may already be in use on either bus.
 	 */
-	if (ret && dp_joins && !display_busy && !held) {
+	if (ret && dp_joins && old_role != USB_ROLE_HOST && !display_busy && !held) {
 		ret = usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
 		if (ret)
 			goto retry;
@@ -1231,6 +1232,14 @@ static void cd321x_update_work(struct work_struct *work)
 
 retry:
 	/*
+	 * Retry an unchanged display on wake as well as a failed join.
+	 * Neither requires stopping a live host on this cable.
+	 */
+	keep_host = old_role == USB_ROLE_HOST && new_role == old_role && new_connected &&
+		    !was_disconnected && dp_connected && (dp_joins || !dp_mode_changed) &&
+		    !(st.data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
+					CD321X_DATA_STATUS_USB4_CONNECTION));
+	/*
 	 * The Thunderbolt provider disabled the port for good after a failed
 	 * resume recovery (see apple_cio_tbt_switch_set()). Other errors,
 	 * including -ESHUTDOWN while the provider unbinds, are retried as before.
@@ -1278,12 +1287,14 @@ retry:
 
 		cd321x_retry_held_mux(cd321x);
 		/* A provider that was not ready yet needs no SAFE first. */
-		if (ret == -EAGAIN)
+		if (ret == -EAGAIN || keep_host)
 			cd321x->pm.force_reconnect = force;
 		return;
 	}
 	/* A deferred PCIe activation is not evidence of a failed cable. */
 	cd321x_retry_revalidation(cd321x, ret != -EAGAIN);
+	if (keep_host)
+		cd321x->pm.force_reconnect = false;
 }
 
 static void cd321x_queue_status(struct cd321x *cd321x)
@@ -1536,7 +1547,7 @@ EXPORT_SYMBOL_GPL(cd321x_revalidate);
  * An attached cable need not generate an IRQ after sleep. Read a fresh
  * snapshot and reapply it with the mode cache invalidated, allowing the
  * provider to validate the resumed session. Preserve a healthy connection;
- * only a real cable change or a failed read/apply requests forced recovery.
+ * only a real cable change or a failed apply requests forced recovery.
  */
 static int cd321x_check_setup(struct cd321x *cd321x, u64 event);
 
