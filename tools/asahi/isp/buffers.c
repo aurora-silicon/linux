@@ -151,6 +151,12 @@ static bool list_empty(struct list_head *h)
 	     node != head &&                                         \
 	     ((p) = container_of(node, struct isp_buffer, m), true); \
 	     node = node->next)
+#define list_for_each_entry_safe(p, t, h, m)                                \
+	for (struct list_head *node = (h)->next, *head = node->prev, *next; \
+	     node != head && (next = node->next,                            \
+			     (p) = container_of(node, struct isp_buffer, m), \
+			     (t) = NULL, true);                             \
+	     node = next)
 #define list_for_each_entry_safe_reverse(p, t, h, m)                         \
 	for (struct list_head *node = (h)->prev, *head = node->next, *prev;  \
 	     node != head && (prev = node->prev,                             \
@@ -232,7 +238,7 @@ struct apple_isp {
 	struct isp_surf *bt_surf;
 	struct isp_surf *discard[ISP_MIN_FRAMES];
 	struct list_head recycle;
-	struct list_head bufs_pending, bufs_submitted, bufs_returned;
+	struct list_head bufs_pending, bufs_submitted, bufs_returned, bufs_held;
 	void *cmd_virt;
 	u64 cmd_iova, fw_iova_mask;
 	int ipc_error, buf_lock, video_lock;
@@ -266,6 +272,8 @@ static pthread_mutex_t *video_lock(void)
 
 #define mutex_lock(l) ((void)(l), pthread_mutex_lock(video_lock()))
 #define mutex_unlock(l) ((void)(l), pthread_mutex_unlock(video_lock()))
+enum vb2_buffer_state { VB2_BUF_STATE_ERROR, VB2_BUF_STATE_DONE };
+static void vb2_buffer_done(struct vb2_buffer *vb, enum vb2_buffer_state state);
 static bool quiescent;
 static void (*transition_error)(struct apple_isp *isp);
 static int send_error;
@@ -419,6 +427,12 @@ static void isp_free_surface(struct apple_isp *isp, struct isp_surf *surf)
 }
 
 /* DRIVER FUNCTIONS */
+/* No buffer comes back in this suite. */
+static void vb2_buffer_done(struct vb2_buffer *vb, enum vb2_buffer_state state)
+{
+	CHECK(false);
+}
+
 int main(void)
 {
 	struct hardware hw = { 0 };
@@ -514,6 +528,7 @@ int main(void)
 	isp.fmt.total_size = 6144;
 	isp.mlvnr_enabled = true;
 	INIT_LIST_HEAD(&isp.bufs_returned);
+	INIT_LIST_HEAD(&isp.bufs_held);
 	isp.ipc_error = 0;
 	fail_surface = 2;
 	CHECK(apple_isp_start_streaming(&isp) == -ENOMEM);

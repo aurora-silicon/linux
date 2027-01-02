@@ -151,9 +151,21 @@ static unsigned int isp_rendered_in_flight(struct apple_isp *isp)
 	return count;
 }
 
-void ipc_bt_complete(struct apple_isp *isp)
+static void isp_complete_buffers(struct apple_isp *isp, struct list_head *list)
 {
 	struct isp_buffer *buf, *tmp;
+
+	lockdep_assert_held(&isp->buf_lock);
+	list_for_each_entry_safe(buf, tmp, list, link) {
+		list_del(&buf->link);
+		if (READ_ONCE(isp->privacy_revoked))
+			buf->return_state = VB2_BUF_STATE_ERROR;
+		vb2_buffer_done(&buf->vb.vb2_buf, buf->return_state);
+	}
+}
+
+void ipc_bt_complete(struct apple_isp *isp)
+{
 	unsigned long flags, i;
 
 	/* The firmware has received its ACK before userspace can reuse a lease. */
@@ -161,12 +173,11 @@ void ipc_bt_complete(struct apple_isp *isp)
 	for_each_set_bit(i, &isp->meta_returned, ISP_MAX_BUFFERS)
 		isp->meta_surfs[i]->submitted = false;
 	isp->meta_returned = 0;
-	list_for_each_entry_safe(buf, tmp, &isp->bufs_returned, link) {
-		list_del(&buf->link);
-		if (READ_ONCE(isp->privacy_revoked))
-			buf->return_state = VB2_BUF_STATE_ERROR;
-		vb2_buffer_done(&buf->vb.vb2_buf, buf->return_state);
-	}
+	/* A start that fails has to give all its buffers back as queued. */
+	if (test_bit(ISP_STATE_STREAMING, &isp->state))
+		isp_complete_buffers(isp, &isp->bufs_returned);
+	else
+		list_splice_tail_init(&isp->bufs_returned, &isp->bufs_held);
 	if (isp->discard[0]) {
 		struct isp_surf *surf, *next;
 
@@ -302,7 +313,8 @@ int ipc_bt_handle(struct apple_isp *isp, struct isp_channel *chan)
 			if (req->arg2 == ISP_IPC_BUFEXC_FLAG_RENDER &&
 			    !READ_ONCE(isp->privacy_revoked))
 				state = VB2_BUF_STATE_DONE;
-			if (isp_is_p010(isp) || isp->discard[0]) {
+			if (isp_is_p010(isp) || isp->discard[0] ||
+			    !test_bit(ISP_STATE_STREAMING, &isp->state)) {
 				buf->return_state = state;
 				list_move_tail(&buf->link, &isp->bufs_returned);
 			} else {
@@ -582,12 +594,22 @@ static void isp_vb2_release_buffers(struct apple_isp *isp,
 	unsigned long flags;
 
 	spin_lock_irqsave(&isp->buf_lock, flags);
+	if (isp->bufs_returned.next) {
+		list_for_each_entry(buf, &isp->bufs_returned, link)
+			vb2_buffer_done(&buf->vb.vb2_buf, state);
+		INIT_LIST_HEAD(&isp->bufs_returned);
+	}
 	list_for_each_entry(buf, &isp->bufs_submitted, link)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	INIT_LIST_HEAD(&isp->bufs_submitted);
 	list_for_each_entry(buf, &isp->bufs_pending, link)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	INIT_LIST_HEAD(&isp->bufs_pending);
+	if (isp->bufs_held.next) {
+		list_for_each_entry(buf, &isp->bufs_held, link)
+			vb2_buffer_done(&buf->vb.vb2_buf, state);
+		INIT_LIST_HEAD(&isp->bufs_held);
+	}
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 }
 
@@ -758,8 +780,11 @@ static int isp_stream_set_running(struct apple_isp *isp)
 	err = READ_ONCE(isp->ipc_error);
 	if (!err && isp->capture_indicator_asserted && READ_ONCE(isp->privacy_revoked))
 		err = -EIO;
-	if (!err)
+	if (!err) {
 		set_bit(ISP_STATE_STREAMING, &isp->state);
+		/* Frames that came back while the stream was starting. */
+		isp_complete_buffers(isp, &isp->bufs_held);
+	}
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
 	return err;
@@ -946,6 +971,8 @@ int apple_isp_video_suspend(struct apple_isp *isp)
 			/* Unreturned buffers can be resubmitted only after camera stop. */
 			spin_lock_irqsave(&isp->buf_lock, flags);
 			list_splice_init(&isp->bufs_submitted, &isp->bufs_pending);
+			if (isp->bufs_held.next)
+				list_splice_init(&isp->bufs_held, &isp->bufs_pending);
 			spin_unlock_irqrestore(&isp->buf_lock, flags);
 		}
 	}
