@@ -328,56 +328,6 @@ static void sn201202x_failed_wakeup_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
 }
 
-static bool sn201202x_test_irq_wake(struct sn201202x_test *t)
-{
-	return irqd_is_wakeup_set(irq_get_irq_data(t->irq));
-}
-
-/* A wakeup source without a sleep event filter: tipd_suspend() arms the event IRQ for wake. */
-static struct sn201202x_test *sn201202x_test_wake_armed_port(struct kunit *test)
-{
-	struct sn201202x_test *t = __sn201202x_test_port(test, false);
-
-	t->sn.cd.tps.wakeup = true;
-	KUNIT_ASSERT_EQ(test, device_init_wakeup(t->dev, true), 0);
-	return t;
-}
-
-static void sn201202x_wake_armed_failed_wakeup_test(struct kunit *test)
-{
-	struct sn201202x_test *t = sn201202x_test_wake_armed_port(test);
-	/* Without idle sleep the port keeps the bus's runtime PM reference from its probe */
-	int usage = atomic_read(&t->dev->power.usage_count);
-
-	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
-	KUNIT_ASSERT_TRUE(test, sn201202x_test_irq_wake(t));
-	t->wakeup_error = -EIO;
-	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), -EIO);
-	/* The wake arm is undone and the event interrupt enabled, as after a good resume. */
-	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
-	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
-	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), usage);
-}
-
-static void sn201202x_wake_armed_bad_mode_test(struct kunit *test)
-{
-	struct sn201202x_test *t = sn201202x_test_wake_armed_port(test);
-
-	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
-	KUNIT_ASSERT_TRUE(test, sn201202x_test_irq_wake(t));
-	t->bad_mode = true;
-	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), -ENODEV);
-	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
-	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
-
-	/* A second sleep cycle stays balanced. */
-	t->bad_mode = false;
-	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
-	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
-	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
-	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
-}
-
 static void sn201202x_rejected_sleep_test(struct kunit *test)
 {
 	struct sn201202x_test *t = sn201202x_test_port(test);
@@ -710,6 +660,51 @@ static struct sn201202x_test *sn201202x_test_wake_port(struct kunit *test)
 	/* As the PM core calls it: the prepare before the suspend */
 	cd321x_pm_prepare(&t->sn.cd.pm);
 	return t;
+}
+
+static bool sn201202x_test_irq_wake(struct sn201202x_test *t)
+{
+	return irqd_is_wakeup_set(irq_get_irq_data(t->irq));
+}
+
+static void sn201202x_wake_armed_failed_wakeup_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+	/* Without idle sleep the port keeps the bus's runtime PM reference from its probe */
+	int usage = atomic_read(&t->dev->power.usage_count);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_ASSERT_TRUE(test, sn201202x_test_irq_wake(t));
+	t->wakeup_error = -EIO;
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), -EIO);
+	/* The wake arm is undone and the event interrupt enabled, as after a good resume. */
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), usage);
+}
+
+static void sn201202x_wake_armed_bad_mode_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_wake_port(test);
+
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_ASSERT_TRUE(test, sn201202x_test_irq_wake(t));
+	t->bad_mode = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
+
+	/* A bad MODE read alone must not look like a lost interrupt mask. */
+	KUNIT_EXPECT_FALSE(test, t->sn.cd.pm.setup_pending);
+
+	/* Same cable at the next prepare. Check that wake is armed again. */
+	t->bad_mode = false;
+	t->sn.cd.sleep_plug = true;
+	KUNIT_ASSERT_EQ(test, sn201202x_suspend(t->dev), 0);
+	KUNIT_ASSERT_TRUE(test, sn201202x_test_irq_wake(t));
+	KUNIT_EXPECT_EQ(test, sn201202x_resume(t->dev), 0);
+	KUNIT_EXPECT_FALSE(test, sn201202x_test_irq_wake(t));
+	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
 }
 
 static unsigned long sn201202x_test_wakeups(struct sn201202x_test *t)
