@@ -51,7 +51,11 @@ properties:
 
   apple,j713-inherited-mappings:
     type: boolean
-    description: The loader validated the inherited J713 SID0 scanout mapping.
+    deprecated: true
+    description:
+      Set by the loader when it enables this node with the inherited SID0
+      mappings on a T8132 machine. Only older kernels read it; newer ones go
+      by the status of the node and check the mappings themselves.
 
   apple,dma-range:
     $ref: /schemas/types.yaml#/definitions/uint64-array
