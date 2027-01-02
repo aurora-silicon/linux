@@ -491,6 +491,12 @@ static int dcpaud_rule_rate(struct snd_pcm_hw_params *params,
 	return snd_interval_rate_bits(r, hits.rates);
 }
 
+static bool dcpaud_chan_is_sio(struct dma_chan *chan)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcpaud_chan_is_sio, chan);
+	return apple_sio_owns_chan(chan);
+}
+
 static int dcpaud_init_dma(struct dcp_audio *dcpaud)
 {
 	struct dma_chan *chan;
@@ -513,8 +519,12 @@ static int dcpaud_init_dma(struct dcp_audio *dcpaud)
 
 silence:
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	/* Without it a stopped link is not held, see dcpaud_silence_start(). */
-	if (dcpaud_native_link(dcpaud) && !dcpaud->silence)
+	/*
+	 * Only SIO supports idle silence transfers; without a silence buffer
+	 * a stopped link is not held, see dcpaud_silence_start().
+	 */
+	if (dcpaud_native_link(dcpaud) && dcpaud_chan_is_sio(dcpaud->chan) &&
+	    !dcpaud->silence)
 		dcpaud->silence = dma_alloc_coherent(dcpaud->chan->device->dev,
 						     DCPAUD_SILENCE_BYTES,
 						     &dcpaud->silence_addr, GFP_KERNEL);
@@ -580,12 +590,6 @@ static void dcpaud_free_void_buffer(struct snd_pcm_substream *substream)
 		snd_pcm_set_runtime_buffer(substream, NULL);
 	snd_dma_free_pages(dmab);
 	kfree(dmab);
-}
-
-static bool dcpaud_chan_is_sio(struct dma_chan *chan)
-{
-	KUNIT_STATIC_STUB_REDIRECT(dcpaud_chan_is_sio, chan);
-	return apple_sio_owns_chan(chan);
 }
 
 /*
@@ -1303,6 +1307,8 @@ static int dcpaud_silence_start(struct dcp_audio *dcpaud)
 	int ret;
 
 	lockdep_assert_held(&dcpaud->link_lock);
+	if (!dcpaud->chan || !dcpaud_chan_is_sio(dcpaud->chan))
+		return -EOPNOTSUPP;
 	if (!dcpaud->silence)
 		return -ENOMEM;
 	if (!dcpaud->idle_set) {
@@ -1871,7 +1877,7 @@ static int dcpaud_hold_link_locked(struct dcp_audio *dcpaud,
 	int ret;
 
 	lockdep_assert_held(&dcpaud->link_lock);
-	if (!dcpaud->chan || !dcpaud->silence)
+	if (!dcpaud->chan || !dcpaud->silence || !dcpaud_chan_is_sio(dcpaud->chan))
 		return -ENODEV;
 	/*
 	 * The SIO channel feeds the DisplayPort audio block, in this device's
@@ -1951,6 +1957,8 @@ void dcpaud_before_modeset(struct platform_device *pdev)
 	if (!dcpaud || !dcpaud->native_link)
 		return;
 	scoped_guard(mutex, &dcpaud->data_lock) {
+		if (dcpaud->chan && !dcpaud_chan_is_sio(dcpaud->chan))
+			return;
 		card = dcpaud_card_get(dcpaud);
 		if (!card || !dcpaud->connected)
 			return;
