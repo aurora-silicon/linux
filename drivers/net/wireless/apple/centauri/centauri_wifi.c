@@ -4135,6 +4135,9 @@ static int wifi_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct ieee80211_channel *chan;
 	int ret = 0;
 
+	if (wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENODATA;
 	mutex_lock(&wifi->lock);
 	if (wdev != &wifi->wdev || !wifi->connected ||
 	    READ_ONCE(wifi->stopping) || !wifi->connect_channel) {
@@ -4182,6 +4185,9 @@ static int wifi_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
 	int ret = 0;
 
+	if (wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENOENT;
 	mutex_lock(&wifi->lock);
 	if (wdev != &wifi->wdev || !wifi->connected ||
 	    READ_ONCE(wifi->stopping) || !ether_addr_equal(mac, wifi->bssid))
@@ -4198,6 +4204,9 @@ static int wifi_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
 	int ret = 0;
 
+	if (index || wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENOENT;
 	mutex_lock(&wifi->lock);
 	if (index || wdev != &wifi->wdev || !wifi->connected ||
 	    READ_ONCE(wifi->stopping)) {
@@ -4216,6 +4225,9 @@ static int wifi_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
 	int ret = 0;
 
+	if (wdev != &wifi->wdev || !READ_ONCE(wifi->connected) ||
+	    READ_ONCE(wifi->stopping))
+		return -ENODATA;
 	mutex_lock(&wifi->lock);
 	if (wdev != &wifi->wdev || !wifi->connected ||
 	    READ_ONCE(wifi->stopping) || !wifi->connect_channel) {
@@ -4340,6 +4352,8 @@ static int wifi_dump_survey(struct wiphy *wiphy, struct net_device *netdev,
 	int ret = 0;
 
 	if (idx)
+		return -ENOENT;
+	if (!READ_ONCE(wifi->connected) || READ_ONCE(wifi->stopping))
 		return -ENOENT;
 	mutex_lock(&wifi->lock);
 	if (!wifi->connected || READ_ONCE(wifi->stopping) ||
