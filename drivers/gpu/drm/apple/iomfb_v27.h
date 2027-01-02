@@ -152,10 +152,30 @@ struct dcp_v27_rt_bw_extended_reply {
 	__le32 status;
 } __packed;
 
+/* D400 provider data property lookup request and reply */
+struct dcp_h17p_get_data_prop_req {
+	char obj[4];
+	char key[0x40];
+	__le32 length;
+	u8 data_null;
+	u8 length_null;
+	u8 padding[2];
+} __packed;
+
+struct dcp_h17p_get_data_prop_resp {
+	u8 data[0xc00];
+	__le32 length;
+} __packed;
+
 #if IS_ENABLED(CONFIG_KUNIT)
+struct device_node;
+
 int dcp_v27_rt_bw_reply(void *out, u32 out_len, const void *in, u32 in_len,
 			u64 scratch, u32 offset, u64 window_size,
 			bool has_doorbell);
+bool dcp_v27_get_data_prop(struct device_node *np,
+			   struct dcp_h17p_get_data_prop_resp *resp,
+			   const struct dcp_h17p_get_data_prop_req *req);
 #endif
 
 bool iomfb_v27_callback_size_valid(unsigned int tag, u32 input, u32 output);
