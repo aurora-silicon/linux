@@ -952,6 +952,8 @@ struct apple_dcp {
 	bool retain_dma;
 	/* RTKit session handed over running by a boot stage (apple,rtkit-handoff) */
 	bool rtkit_adopted;
+	/* Its endpoint map went to that stage only, see dcp_may_have_endpoint() */
+	bool rtkit_map_unknown;
 	/* Fixed-port adopted DPTX release deferred until IOMFB is active */
 	bool adopted_dptx_release_pending;
 	/* From the deferral until that release is over: the loader's display is still up */
@@ -2654,6 +2656,7 @@ void dcp_v13_color_mark_unknown(struct apple_dcp *dcp);
 void dcp_v13_color_reset(struct apple_dcp *dcp);
 void dcp_v13_color_retry(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
+bool dcp_may_have_endpoint(struct apple_dcp *dcp, u8 endpoint);
 bool dcp_paced_rates(struct apple_dcp *dcp);
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
 		       const struct drm_display_mode *new);
