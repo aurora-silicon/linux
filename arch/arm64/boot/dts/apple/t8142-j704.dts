@@ -503,6 +503,8 @@
 
 &sleep {
 	apple,display-coprocessors = <&dcp &dcpext0 &dcpext1>;
+	/* Right-side USB-C (hpm3) sits on nub_spmi_a1; J813/J815 have only nub_spmi_a0. */
+	apple,spmi-a1 = <&nub_spmi_a1>;
 };
 
 &hpm0 {

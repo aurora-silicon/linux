@@ -57,6 +57,13 @@ properties:
       programming the RTC alarm, with their prior enable state restored on
       return. Other peripheral interrupt sources are left unchanged.
 
+  apple,spmi-a1:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional secondary HPM SPMI bus controller whose wake-notify enable
+      word must be masked for sleep and restored on wake (e.g. J704
+      nub-spmi-a1).
+
   apple,apcie:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
