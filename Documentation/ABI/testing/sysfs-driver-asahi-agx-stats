@@ -231,6 +231,21 @@ Description:
 		           of the commands' own execution intervals for loads
 		           busy more than half the time.
 
+		busy_accounted_ns
+		           Cumulative duration of intervals used to estimate
+		           busy_ns, before utilisation weighting. Delta
+		           busy_ns divided by delta busy_accounted_ns gives
+		           the estimated utilisation of the accounted interval,
+		           not wall-time engine occupancy.
+		busy_unaccounted_gap_ns
+		           Cumulative portion of positive firmware timestamp gaps
+		           excluded by the long-gap clamp. This time may be gated
+		           or unreported; neither classify it as idle nor extrapolate
+		           the later sample across it. This does not count time
+		           outside accepted timestamp pairs (e.g. first sample,
+		           timestamp rebase or before a pending sample arrives).
+		           Both values follow busy_ns validity and saturation.
+
 		requested_frequency_hz, power_mw, temperature_raw
 		           Unsupported.
 

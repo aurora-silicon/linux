@@ -131,6 +131,8 @@ pub(crate) struct AgxStatsSnapshot {
     pub(crate) achieved_frequency_hz: u64,
     pub(crate) busy_status: u32,
     pub(crate) busy_ns: u64,
+    pub(crate) busy_accounted_ns: u64,
+    pub(crate) busy_unaccounted_gap_ns: u64,
     pub(crate) power_mw: Option<u32>,
     pub(crate) temperature_raw: Option<u32>,
     pub(crate) util_supported: bool,
@@ -197,7 +199,14 @@ impl AgxStatsSnapshot {
             }
         )?;
         writeln!(w, "utilisation_samples {}", self.util_samples)?;
-        writeln!(w, "utilisation_host_ns {}", self.util_host_ns)
+        writeln!(w, "utilisation_host_ns {}", self.util_host_ns)?;
+        if self.busy_status == STATS_VALID {
+            writeln!(w, "busy_accounted_ns {}", self.busy_accounted_ns)?;
+            writeln!(w, "busy_unaccounted_gap_ns {}", self.busy_unaccounted_gap_ns)
+        } else {
+            writeln!(w, "busy_accounted_ns {}", stats_quality(self.busy_status))?;
+            writeln!(w, "busy_unaccounted_gap_ns {}", stats_quality(self.busy_status))
+        }
     }
 }
 
@@ -215,6 +224,8 @@ pub(crate) struct AgxStats {
     gated: bool,
     busy_mark: Option<u64>,
     busy_ns: u64,
+    busy_accounted_ns: u64,
+    busy_unaccounted_gap_ns: u64,
     util_period_ticks: u64,
     max_age_ns: u64,
     pub(super) supported: bool,
@@ -237,6 +248,8 @@ impl AgxStats {
             gated: false,
             busy_mark: None,
             busy_ns: 0,
+            busy_accounted_ns: 0,
+            busy_unaccounted_gap_ns: 0,
             util_period_ticks,
             max_age_ns,
             supported,
@@ -274,6 +287,16 @@ impl AgxStats {
                 let window = if gap <= max_window { gap } else { self.util_period_ticks };
                 let ns = window * u64::from(device) * 1_000_000_000 / (100 * STATS_TIMER_HZ);
                 self.busy_ns = self.busy_ns.saturating_add(ns);
+                self.busy_accounted_ns = self.busy_accounted_ns.saturating_add(
+                    window * 1_000_000_000 / STATS_TIMER_HZ,
+                );
+                // A long gap can be gated time or lost records. Do not assign
+                // the next sample's percentage to the unaccounted interval.
+                let unaccounted = gap - window;
+                let gap_ns = (unaccounted / STATS_TIMER_HZ)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add((unaccounted % STATS_TIMER_HZ) * 1_000_000_000 / STATS_TIMER_HZ);
+                self.busy_unaccounted_gap_ns = self.busy_unaccounted_gap_ns.saturating_add(gap_ns);
             }
             Some(mark) if mark - ts <= rebase => return,
             _ => {}
@@ -381,6 +404,8 @@ impl AgxStats {
                 achieved_frequency_hz: 0,
                 busy_status: STATS_UNSUPPORTED,
                 busy_ns: 0,
+                busy_accounted_ns: 0,
+                busy_unaccounted_gap_ns: 0,
                 power_mw: None,
                 temperature_raw: None,
                 util_supported: false,
@@ -430,6 +455,8 @@ impl AgxStats {
                 STATS_UNSUPPORTED
             },
             busy_ns: self.busy_ns,
+            busy_accounted_ns: self.busy_accounted_ns,
+            busy_unaccounted_gap_ns: self.busy_unaccounted_gap_ns,
             power_mw: None,
             temperature_raw: None,
             util_supported: true,
