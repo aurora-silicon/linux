@@ -93,7 +93,14 @@ impl Vm {
                 )?;
             }
         }
-        self.map_internal_batch(&batch)
+        self.map_internal_batch(&batch)?;
+        let mut tpc_ranges = [(0u64, 0u64); t3::RENDER_PASS_SLOTS];
+        for (i, dst) in tpc_ranges.iter_mut().take(slot_count).enumerate() {
+            let va_off = ((slot_start + i) as u64) * t3::TIER3_RENDER_SLOT_STRIDE;
+            *dst = (t3::TIER3_RENDER_TPC_VA + va_off, t3::RENDER_TPC_BYTES as u64);
+        }
+        self.record_cached_internal_ranges(&tpc_ranges[..slot_count]);
+        Ok(())
     }
 
     #[inline]
@@ -283,6 +290,10 @@ impl Vm {
         }
         drop(batch);
         if let Some(p) = new_tpc {
+            self.record_cached_internal_ranges(&[(
+                t3::TIER3_RENDER_LARGE_TPC_VA,
+                p.size() as u64,
+            )]);
             sc.large_tpc = Some(p);
         }
         if let Some(p) = new_tilemap {
@@ -331,6 +342,7 @@ impl Vm {
         }
         let mem = PinnedPages::new(self.raw_dev, size)?;
         self.map_internal_cached_pages(gva, mem.pages())?;
+        self.record_cached_internal_ranges(&[(gva, mem.size() as u64)]);
         *slot = Some((gva, mem));
         self.tier3_comp_preempt_mapped.store(true, Ordering::Release);
         Ok(())

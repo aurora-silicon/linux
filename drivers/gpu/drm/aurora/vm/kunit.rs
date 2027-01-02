@@ -1937,4 +1937,118 @@ mod vm_drop_tests {
         assert!(rig.uat.free_asid(asid, 0));
         Ok(())
     }
+
+    #[test]
+    fn test_vm_drop_downgrades_cached_internal_ranges_before_asid_detach() -> Result {
+        use super::{downgrade_cached_internal_ranges_for_drop, AsidBinding, CachedInternalRanges};
+        use crate::chip::PAGE_SIZE;
+        use crate::uat::{
+            PTE_GPU_CACHED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_FW_USER_RW, PTE_NG,
+        };
+        use crate::v27_2_rt as t3;
+        use core::cell::RefCell;
+
+        const PG: u64 = PAGE_SIZE as u64;
+        let spec = crate::chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        uat.note_vm_created();
+        let pt = RefCell::new(ManuallyDrop::new(PgTable::new(core::ptr::null_mut())?));
+        let preempt_va = 0x70_0100_0000u64;
+        let tpc_va = t3::TIER3_RENDER_TPC_VA;
+        let large_tpc_va = t3::TIER3_RENDER_LARGE_TPC_VA;
+        let p0 = 0x4100_0000u64;
+        let p1 = 0x4100_4000u64;
+        let p2 = 0x4100_8000u64;
+        let l1_dma = {
+            let mut p = pt.borrow_mut();
+            p.map_fw_pages(preempt_va, &[p0], PTE_GPU_CACHED_RW)?;
+            p.map_fw_pages(tpc_va, &[p1], PTE_GPU_FW_USER_RW)?;
+            p.map_fw_pages(large_tpc_va, &[p2], PTE_GPU_FW_USER_RW)?;
+            p.l1_dma
+        };
+        let mut cached = CachedInternalRanges::new();
+        cached.record(preempt_va, PG);
+        cached.record(tpc_va, PG);
+        cached.record(large_tpc_va, PG);
+
+        /* 1. Last-queue detach downgrades cached internal pools before free_asid(), and
+         *    a later queue re-attach restores PTE_ATTR_CACHED before allocating a new ASID. */
+        let mut binding = AsidBinding::new();
+        let asid1 = binding.attach(|| Ok(uat.alloc_asid(l1_dma, 0, 0, 10)?.0))?;
+        assert_ne!(asid1, 0);
+        let tlbi0 = uat.tlbi_count.load(Ordering::Relaxed);
+        let detached = binding.detach(false, |a| {
+            assert!(cached.downgrade_before_unbind(&mut pt.borrow_mut(), || uat.tlbi_asid(a)));
+            {
+                let p = pt.borrow();
+                assert_eq!(p.lookup(preempt_va), p0 | PTE_GPU_SHARED_RW);
+                assert_eq!(p.lookup(tpc_va), p1 | (PTE_GPU_FW_SHARED_RW | PTE_NG));
+                assert_eq!(p.lookup(large_tpc_va), p2 | (PTE_GPU_FW_SHARED_RW | PTE_NG));
+            }
+            uat.free_asid(a, 0)
+        });
+        assert_eq!(detached, Some(asid1));
+        assert!(cached.downgraded);
+        assert!(uat.tlbi_count.load(Ordering::Relaxed) >= tlbi0 + 2);
+
+        let asid2 = binding.attach(|| {
+            assert!(cached.restore_after_downgrade(&mut pt.borrow_mut(), None::<fn()>));
+            let (a, _, _) = uat.alloc_asid(l1_dma, 0, 0, 10)?;
+            cached.downgraded = false;
+            Ok(a)
+        })?;
+        assert_ne!(asid2, 0);
+        assert!(!cached.downgraded);
+        {
+            let p = pt.borrow();
+            assert_eq!(p.lookup(preempt_va), p0 | PTE_GPU_CACHED_RW);
+            assert_eq!(p.lookup(tpc_va), p1 | PTE_GPU_FW_USER_RW);
+            assert_eq!(p.lookup(large_tpc_va), p2 | PTE_GPU_FW_USER_RW);
+        }
+
+        /* 2. Dropping a VM while still bound (`asid != 0`) also downgrades before free_asid(). */
+        let tlbi_before = uat.tlbi_count.load(Ordering::Relaxed);
+        let mut saw_downgraded = false;
+        let kept = complete_vm_drop(
+            &uat,
+            10,
+            true,
+            false,
+            false,
+            asid2,
+            0,
+            (),
+            |u, a, fence| {
+                {
+                    let mut p = pt.borrow_mut();
+                    assert!(downgrade_cached_internal_ranges_for_drop(
+                        &mut p,
+                        cached.as_slice()
+                    ));
+                    let _ = p.take_need_full_tlbi();
+                    crate::shim::dsb_sy();
+                    assert_eq!(p.lookup(preempt_va), p0 | PTE_GPU_SHARED_RW);
+                    assert_eq!(p.lookup(tpc_va), p1 | (PTE_GPU_FW_SHARED_RW | PTE_NG));
+                    assert_eq!(
+                        p.lookup(large_tpc_va),
+                        p2 | (PTE_GPU_FW_SHARED_RW | PTE_NG)
+                    );
+                }
+                u.tlbi_asid(a);
+                saw_downgraded = true;
+                u.free_asid(a, fence)
+            },
+            || {},
+            || {
+                // SAFETY: `asid2` was detached by `free_asid`.
+                unsafe { ManuallyDrop::drop(&mut pt.borrow_mut()) };
+            },
+        );
+        assert!(!kept);
+        assert!(saw_downgraded);
+        assert!(uat.tlbi_count.load(Ordering::Relaxed) >= tlbi_before + 2);
+        assert!(!uat.address_space_leaked());
+        assert_eq!(uat.live_vms(), 0);
+        Ok(())
+    }
 }
