@@ -653,6 +653,9 @@ mod lifetime {
         pub(super) has_active: AtomicBool,
         pub(super) closed: AtomicBool,
         pub(super) changed: CondVar,
+        pub(super) purge_state: Mutex<usize>,
+        pub(super) purge_active: AtomicBool,
+        pub(super) purge_done: CondVar,
     }
     impl VmLifetime {
         pub fn new() -> Arc<Self> {
@@ -661,6 +664,9 @@ mod lifetime {
                 has_active: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 changed: CondVar::new(),
+                purge_state: Mutex(StdMutex::new(0)),
+                purge_active: AtomicBool::new(false),
+                purge_done: CondVar::new(),
             })
         }
         /* @lifetime */
