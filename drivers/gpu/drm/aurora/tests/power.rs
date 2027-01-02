@@ -2224,6 +2224,279 @@ mod suite {
         // Clear drops steady back to 0.
         s.clear_active();
         eqs!(sksm_clpc_steady_until(s.steady_until(), true) => 0);
+
+        // Non-graded default (`idle_reset_below_top == false`): after a >= IDLE_RST idle gap,
+        // `on_service` and `on_publish` emit `Clear` and keep `below_top == false` so the next
+        // publish immediately arms `steady_until()` without bypassing the lockless fast path.
+        let mut s_plain = ClpcBusyShare::new();
+        eqs!(s_plain.on_publish(T0) => None);
+        eqs!(s_plain.on_drain(T0 + 5 * MS) => None);
+        let t_idle_plain = T0 + 5 * MS + power::CLPC_BUSY_IDLE_RESET_NS;
+        eqs!(s_plain.on_service(t_idle_plain, false) => Some(A::Clear));
+        let t_wake_plain = t_idle_plain + 50 * MS;
+        eqs!(s_plain.on_publish(t_wake_plain) => None);
+        checks!(s_plain.steady_until().is_some());
+
+        let mut s_plain2 = ClpcBusyShare::new();
+        eqs!(s_plain2.on_publish(T0) => None);
+        eqs!(s_plain2.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_plain2.on_publish(t_idle_plain) => Some(A::Clear));
+        checks!(s_plain2.steady_until().is_some());
+
+        // Graded mode (`set_idle_reset_below_top(true)`): `on_publish` / `on_service` idle reset
+        // emits `IdleReset` while keeping `below_top` armed so cold light frames stay at DCS 0
+        // and genuine sustained or high-duty cold bursts lift to 1000 at `CLPC_BUSY_LONG_NS`.
+        let mut s_gr = ClpcBusyShare::new();
+        s_gr.set_idle_reset_below_top(true);
+        eqs!(s_gr.on_publish(T0) => None);
+        eqs!(s_gr.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_gr.on_publish(t_idle_plain) => Some(A::IdleReset));
+        eqs!(s_gr.steady_until() => None);
+        eqs!(s_gr.on_service(t_idle_plain + power::CLPC_BUSY_LONG_NS, true) => Some(A::Set(1000)));
+        checks!(s_gr.steady_until().is_some());
+
+        // Idle reset via `on_service` also preserves `idle_reset_below_top` across `clear_active()`
+        // and lifts a cold high-duty burst to 1000.
+        let mut s_gr2 = ClpcBusyShare::new();
+        s_gr2.set_idle_reset_below_top(true);
+        s_gr2.clear_active();
+        eqs!(s_gr2.on_publish(T0) => None);
+        eqs!(s_gr2.on_drain(T0 + 5 * MS) => None);
+        eqs!(s_gr2.on_service(t_idle_plain, false) => Some(A::IdleReset));
+        let t_hi = t_idle_plain + 50 * MS;
+        eqs!(s_gr2.on_publish(t_hi) => None);
+        eqs!(s_gr2.steady_until() => None);
+        eqs!(s_gr2.on_drain(t_hi + 25 * MS) => None);
+        eqs!(s_gr2.on_publish(t_hi + 27 * MS) => None);
+        eqs!(s_gr2.on_service(t_hi + power::CLPC_BUSY_LONG_NS, true) => Some(A::Set(1000)));
+    }
+
+    #[test]
+    fn test_clpc_light_effort_and_feed_force_full() {
+        const HZ: u64 = fence::COMMAND_TIMESTAMP_HZ;
+        const US: u64 = HZ / 1_000_000;
+
+        // T6041 OPP table: 10 active states from opp01 (338 MHz) through opp15 (1578 MHz).
+        let t6041_opps = [
+            0, 338, 618, 796, 924, 952, 1056, 1062, 1182, 1182, 1312, 1242, 1380, 1326, 1470, 1578,
+        ];
+        let t6041_states = [0u8, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15];
+        let mut table = [0u32; power::CLPC_EFFORT_TABLE_MAX];
+        let (n, base_bounded) =
+            power::clpc_effort_table(&t6041_opps, &t6041_states, 1, &mut table);
+        eqs!(
+            n => 10,
+            base_bounded => true,
+            &table[..n] => &[
+                0x36d5, 0x6443, 0x8123, 0x95e7, 0xab51,
+                0xbfc2, 0xd4d9, 0xdfe1, 0xee7b, 0x10000,
+            ]
+        );
+        // Base OPP rounds down (<= 338 MHz); active OPPs round up (exact MHz after >> 16).
+        assert!((1578u64 * u64::from(table[0])) >> 16 <= 338);
+        let expected_mhz = [618u64, 796, 924, 1056, 1182, 1312, 1380, 1470, 1578];
+        for (&eff, &mhz) in table[1..n].iter().zip(expected_mhz.iter()) {
+            eqs!((1578u64 * u64::from(eff)) >> 16 => mhz);
+        }
+
+        // Fine-rung table (338 -> 492 MHz, < 50% jump) omits base OPP cleanly and
+        // marks `base_bounded = false` so index 0 is treated as a normal active rung.
+        let fine_opps = [
+            0, 338, 492, 618, 796, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338, 1326, 1470,
+        ];
+        let (n_fine, fine_bounded) =
+            power::clpc_effort_table(&fine_opps, &t6041_states, 1, &mut table);
+        eqs!(
+            n_fine => 9,
+            fine_bounded => false,
+            table[0] => 0x55af,
+            table[n_fine - 1] => 0x10000
+        );
+
+        // Short, flat, non-monotonic, or malformed tables disable continuous effort (return (0, false)).
+        eqs!(
+            power::clpc_effort_table(&t6041_opps, &[0, 1, 2], 1, &mut table) => (0, false),
+            power::clpc_effort_table(&[0, 0, 618, 1578], &[0, 1, 2, 3], 1, &mut table) => (0, false),
+            power::clpc_effort_table(&[0, 338, 338, 1578], &[0, 1, 2, 3], 1, &mut table) => (0, false),
+            power::clpc_effort_table(&[0, 338, 1578, 1578], &[0, 1, 2, 3], 1, &mut table) => (0, false),
+            power::clpc_effort_table(
+                &[0, 338, 900, 700, 1578], &[0, 1, 2, 3, 4], 1, &mut table,
+            ) => (0, false),
+            power::clpc_effort_table(&[0, 338, 618], &[0, 1, 2, 3], 1, &mut table) => (0, false)
+        );
+
+        // Paced 120 Hz video (8.33 ms gaps > 2 ms max_refill) must not trigger force_full.
+        let paced = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..24 {
+            paced.note(1, t, t + 500 * US, now);
+            t += 8_333 * US;
+            now += 8_333_333;
+        }
+        assert!(!paced.force_full_effort(now - 8_333_333));
+
+        // Sustained per-context run triggers ctx_sustained() and force_full_effort().
+        let sustained = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            sustained.note(3, t, t + 400 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(sustained.ctx_sustained(last_now));
+        assert!(sustained.force_full_effort(last_now));
+        assert!(sustained.force_full_effort(last_now + fw::FeedDetector::BOUND_LINGER_NS - 1));
+        assert!(!sustained.force_full_effort(last_now + fw::FeedDetector::BOUND_LINGER_NS));
+
+        // GPU-bound burst triggers bound() and force_full_effort().
+        let bound = fw::FeedDetector::new_gated(HZ);
+        let mut t = 100_000u64;
+        let mut now = 1_000_000_000u64;
+        for _ in 0..16 {
+            bound.note(5, t, t + 950 * US, now);
+            t += 1_000 * US;
+            now += 1_000_000;
+        }
+        let last_now = now - 1_000_000;
+        assert!(bound.bound(last_now));
+        assert!(bound.force_full_effort(last_now));
+
+        // Closed-loop 240 submits/s stream: at full clock (1.62 ms wall, 0.5 ms exec ->
+        // 388 permille wall, 120 permille exec) ClpcBusyShare reports 120 for both; once
+        // scaled to light clock (2.395 ms wall, 1.275 ms exec -> 574 permille wall, 306
+        // permille exec), CLPC wall guard reports 574 while last_exec_permille() stays 306
+        // (< 450 exit) so light effort does not oscillate. An unmeasured pass falls back
+        // last_exec_permille() to 574 (>= 450 exit).
+        let mut s = power::ClpcBusyShare::new();
+        let w1_start = 4_000_000_000u64;
+        let step = 4_166_666u64; // 240 Hz -> 48 submits inside 200 ms window
+        let mut t = w1_start;
+        let mut act = None;
+        for _ in 0..48 {
+            if let Some(a) = s.on_publish(t) { act = Some(a); }
+            s.record_exec(500_000, false);
+            if let Some(a) = s.on_drain(t + 1_620_000) { act = Some(a); }
+            t += step;
+        }
+        let w2_start = w1_start + power::CLPC_BUSY_WINDOW_NS;
+        let act = act.or_else(|| s.on_service(w2_start, false));
+        eqs!(act => Some(power::ClpcBusyAction::Set(120)));
+        eqs!(s.last_exec_permille() => 120);
+
+        t = w2_start;
+        let mut act2 = None;
+        for _ in 0..48 {
+            if let Some(a) = s.on_publish(t) { act2 = Some(a); }
+            s.record_exec(1_275_000, false);
+            if let Some(a) = s.on_drain(t + 2_395_000) { act2 = Some(a); }
+            t += step;
+        }
+        let w3_start = w2_start + power::CLPC_BUSY_WINDOW_NS;
+        let act2 = act2.or_else(|| s.on_service(w3_start, false));
+        eqs!(act2 => Some(power::ClpcBusyAction::Set(574)));
+        eqs!(s.last_exec_permille() => 306);
+
+        t = w3_start;
+        let mut act3 = None;
+        for i in 0..48 {
+            if let Some(a) = s.on_publish(t) { act3 = Some(a); }
+            s.record_exec(1_275_000, i == 0);
+            if let Some(a) = s.on_drain(t + 2_395_000) { act3 = Some(a); }
+            t += step;
+        }
+        let act3 = act3.or_else(|| s.on_service(w3_start + power::CLPC_BUSY_WINDOW_NS, false));
+        eqs!(act3 => Some(power::ClpcBusyAction::Set(574)));
+        eqs!(s.last_exec_permille() => 574);
+        eqs!(s.last_max_run_us() => 2_395);
+
+        // Peak single continuous run tracking in ClpcBusyShare (vsync guard):
+        // 1) Bursty 10 ms single frame + 11 light 0.15 ms 60 Hz compositor frames
+        //    averages only 58 permille (< 60), yet reports last_max_run_us() == 10_000.
+        let mut s_burst = power::ClpcBusyShare::new();
+        let b_start = 8_000_000_000u64;
+        assert_eq!(s_burst.on_publish(b_start), None);
+        s_burst.record_exec(10_000_000, false);
+        assert_eq!(s_burst.on_drain(b_start + 10_200_000), None);
+        for i in 1..12u64 {
+            let ft = b_start + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(150_000, false);
+            assert_eq!(s_burst.on_drain(ft + 400_000), None);
+        }
+        let b_act = s_burst.on_service(b_start + power::CLPC_BUSY_WINDOW_NS, false);
+        eqs!(
+            b_act => Some(power::ClpcBusyAction::Set(58)),
+            s_burst.last_exec_permille() => 58,
+            s_burst.last_max_run_us() => 10_000
+        );
+
+        // 2) Multi-pass 10 ms continuous frame (4x 2.5 ms passes before drain)
+        //    plus light compositor frames accumulates into a single 10_000 us peak run.
+        let b2_start = b_start + power::CLPC_BUSY_WINDOW_NS;
+        for p in 0..4u64 {
+            assert_eq!(s_burst.on_publish(b2_start + p * 2_600_000), None);
+            s_burst.record_exec(2_500_000, false);
+        }
+        assert_eq!(s_burst.on_drain(b2_start + 10_400_000), None);
+        for i in 1..12u64 {
+            let ft = b2_start + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(150_000, false);
+            assert_eq!(s_burst.on_drain(ft + 400_000), None);
+        }
+        let b2_act = s_burst.on_service(b2_start + power::CLPC_BUSY_WINDOW_NS, false);
+        eqs!(
+            b2_act => Some(power::ClpcBusyAction::Set(58)),
+            s_burst.last_exec_permille() => 58,
+            s_burst.last_max_run_us() => 10_000
+        );
+
+        // 3) Steady light 60 Hz video (0.5 ms exec / 1.0 ms wall) reports 500 us max run,
+        //    and a 10 ms run spanning a window boundary reports partial >= 5_000 us in
+        //    window 1 and full 10_000 us when it drains in window 2.
+        let b3_start = b2_start + power::CLPC_BUSY_WINDOW_NS;
+        for i in 0..12u64 {
+            let ft = b3_start + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(500_000, false);
+            assert_eq!(s_burst.on_drain(ft + 1_000_000), None);
+        }
+        let b3_act = s_burst.on_service(b3_start + power::CLPC_BUSY_WINDOW_NS, false);
+        eqs!(
+            b3_act => Some(power::ClpcBusyAction::Set(30)),
+            s_burst.last_exec_permille() => 30,
+            s_burst.last_max_run_us() => 500
+        );
+
+        let b4_start = b3_start + power::CLPC_BUSY_WINDOW_NS;
+        for i in 0..11u64 {
+            let ft = b4_start + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(200_000, false);
+            assert_eq!(s_burst.on_drain(ft + 400_000), None);
+        }
+        assert_eq!(s_burst.on_publish(b4_start + 195_000_000), None);
+        let b4_act = s_burst.on_service(b4_start + power::CLPC_BUSY_WINDOW_NS, true);
+        eqs!(
+            b4_act => Some(power::ClpcBusyAction::Set(36)),
+            s_burst.last_max_run_us() => 5_000
+        );
+        s_burst.record_exec(10_000_000, false);
+        assert_eq!(s_burst.on_drain(b4_start + power::CLPC_BUSY_WINDOW_NS + 5_000_000), None);
+        for i in 1..12u64 {
+            let ft = b4_start + power::CLPC_BUSY_WINDOW_NS + i * 16_666_666;
+            assert_eq!(s_burst.on_publish(ft), None);
+            s_burst.record_exec(200_000, false);
+            assert_eq!(s_burst.on_drain(ft + 400_000), None);
+        }
+        let b5_act = s_burst.on_service(b4_start + 2 * power::CLPC_BUSY_WINDOW_NS, false);
+        eqs!(
+            b5_act => Some(power::ClpcBusyAction::Set(47)),
+            s_burst.last_max_run_us() => 10_000
+        );
     }
 
     #[test]

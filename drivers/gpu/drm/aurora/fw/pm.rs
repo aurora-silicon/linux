@@ -785,14 +785,19 @@ impl Firmware {
         }
     }
 
-    fn apply_classic_clpc_busy(&self, action: Option<power::ClpcBusyAction>) {
+    fn apply_classic_clpc_busy(
+        &self, action: Option<power::ClpcBusyAction>, exec_permille: u32, max_run_us: u32,
+    ) {
         let Some(action) = action else { return; };
         if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
         self.clpc_poking.fetch_add(1, Ordering::SeqCst);
         let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
         if !raw.is_null() {
             match action {
-                power::ClpcBusyAction::Set(permille) => shim::clpc_set_busy(raw, permille),
+                power::ClpcBusyAction::Set(permille) => {
+                    shim::clpc_set_busy_exec(raw, permille, exec_permille, max_run_us);
+                }
+                power::ClpcBusyAction::IdleReset => shim::clpc_idle_reset(raw),
                 power::ClpcBusyAction::Clear => shim::clpc_clear_busy(raw),
             }
         }
@@ -893,7 +898,7 @@ impl Firmware {
         };
         let has_clpc = self.clpc_raw.load(Ordering::Relaxed) != 0;
         let cooling_due_ns = cooling_due_ns.or_else(|| has_clpc.then_some(power::SAMPLE_NS));
-        let (next, clpc_action, was_busy_before, is_busy_after) = {
+        let (next, clpc_action, clpc_exec, clpc_max_run_us, was_busy_before, is_busy_after) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
             let now = self.power_now();
@@ -953,12 +958,19 @@ impl Firmware {
                     })
             };
             self.classic_power_steady.store(steady, Ordering::Release);
-            (next, clpc_action, busy, is_busy_after)
+            (
+                next,
+                clpc_action,
+                p.clpc_busy.last_exec_permille(),
+                p.clpc_busy.last_max_run_us(),
+                busy,
+                is_busy_after,
+            )
         };
         if !publishing && is_busy_after {
             self.refresh_classic_clpc_active();
         }
-        self.apply_classic_clpc_busy(clpc_action);
+        self.apply_classic_clpc_busy(clpc_action, clpc_exec, clpc_max_run_us);
         let sample_due = (has_cooling && power::read_due(c.last_cooling_ns, cooling_now))
             || (has_clpc && power::read_due(c.last_cap_ns, cooling_now));
         let (sched, set_force_sample) = power::classic_power_schedule(
@@ -990,7 +1002,7 @@ impl Firmware {
     }
 
     pub(super) fn classic_power_drained(&self) {
-        let (next, clpc_action) = {
+        let (next, clpc_action, clpc_exec, clpc_max_run_us) = {
             let mut p = self.classic_power.lock();
             if !p.ready { return; }
             /* Dekker pair with `classic_power_service(true)`: clear `classic_power_steady`
@@ -1017,9 +1029,14 @@ impl Firmware {
             } else {
                 next
             };
-            (next, clpc_action)
+            (
+                next,
+                clpc_action,
+                p.clpc_busy.last_exec_permille(),
+                p.clpc_busy.last_max_run_us(),
+            )
         };
-        self.apply_classic_clpc_busy(clpc_action);
+        self.apply_classic_clpc_busy(clpc_action, clpc_exec, clpc_max_run_us);
         self.arm_classic_power(next);
     }
 
@@ -1252,6 +1269,20 @@ impl Firmware {
                 if !pol.is_null() {
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(region_c_effort_offset(self.spec)) };
+                    let mut effort_table = [0u32; power::CLPC_EFFORT_TABLE_MAX];
+                    let effort_count = self
+                        .clpc_effort_count
+                        .load(Ordering::Acquire)
+                        .min(power::CLPC_EFFORT_TABLE_MAX as u32);
+                    let base_bounded = self.clpc_effort_base_bounded.load(Ordering::Relaxed);
+                    for i in 0..(effort_count as usize) {
+                        effort_table[i] = self.clpc_effort_table[i].load(Ordering::Relaxed);
+                    }
+                    shim::clpc_set_effort_table(
+                        cur.raw(),
+                        &effort_table[..(effort_count as usize)],
+                        base_bounded,
+                    );
                     shim::clpc_set_effort(
                         cur.raw(),
                         effort_ptr,
@@ -1356,7 +1387,7 @@ impl Firmware {
         if self.power_now() < self.classic_power_steady.load(Ordering::Acquire) {
             return;
         }
-        let action = {
+        let (action, exec_permille, max_run_us) = {
             let mut p = self.classic_power.lock();
             let now = self.power_now();
             let (exec_ns, unmeasured) = self.feed.take_clpc_exec();
@@ -1369,9 +1400,13 @@ impl Firmware {
                 p.sksm_clpc_deadline_ns.is_some(),
             );
             self.classic_power_steady.store(steady, Ordering::Release);
-            action
+            (
+                action,
+                p.clpc_busy.last_exec_permille(),
+                p.clpc_busy.last_max_run_us(),
+            )
         };
-        self.apply_classic_clpc_busy(action);
+        self.apply_classic_clpc_busy(action, exec_permille, max_run_us);
     }
 
     #[inline]
@@ -1386,9 +1421,36 @@ impl Firmware {
         seq
     }
 
+    const CLPC_COMPUTE_ONLY_LINGER_NS: u64 = 50_000_000;
+
+    #[inline]
+    fn clpc_force_full_state(&self, now_ns: u64) -> (bool, bool) {
+        let feed_boost = self.feed.force_full_effort(now_ns);
+        let force_full =
+            feed_boost || now_ns < self.clpc_compute_only_until.load(Ordering::Acquire);
+        (force_full, feed_boost)
+    }
+
+    #[inline]
+    pub(super) fn sync_clpc_force_full(&self, now_ns: u64) {
+        if !self.spec.is_sksm_v26b123() || self.clpc_raw.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let (force_full, feed_boost) = self.clpc_force_full_state(now_ns);
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            shim::clpc_set_force_full(raw, force_full, feed_boost);
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
+    }
+
     pub(super) fn sksm_clpc_busy_drained(&self, poke_seq: u64) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let action = {
+        if self.spec.is_sksm_v26b123() {
+            self.sync_clpc_force_full(crate::fence::now_ns());
+        }
+        let (action, exec_permille, max_run_us) = {
             let mut p = self.classic_power.lock();
             /* Dekker pair with `sksm_clpc_busy_publish()`: clear `classic_power_steady`
              * before re-checking `any_work_in_flight()` so a concurrent doorbell cannot
@@ -1402,7 +1464,11 @@ impl Firmware {
             let action = p.clpc_busy.on_drain(now);
             let next = p.clpc_busy.next_check(now);
             self.schedule_sksm_clpc_power(&mut p.sksm_clpc_deadline_ns, now, next, false);
-            action
+            (
+                action,
+                p.clpc_busy.last_exec_permille(),
+                p.clpc_busy.last_max_run_us(),
+            )
         };
         if self.spec.has_split_effort_hold() && self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
@@ -1410,12 +1476,15 @@ impl Firmware {
             if !raw.is_null() { shim::clpc_drained(raw, poke_seq); }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
-        self.apply_classic_clpc_busy(action);
+        self.apply_classic_clpc_busy(action, exec_permille, max_run_us);
     }
 
     pub(super) fn sksm_clpc_busy_service(&self) {
         if self.spec.is_classic() || self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
-        let (active, action) = {
+        if self.spec.is_sksm_v26b123() {
+            self.sync_clpc_force_full(crate::fence::now_ns());
+        }
+        let (active, action, exec_permille, max_run_us) = {
             let mut p = self.classic_power.lock();
             /* Dekker pair with `sksm_clpc_busy_publish()`: clear `classic_power_steady`
              * before sampling `any_work_in_flight()` so an early service tick cannot
@@ -1435,12 +1504,17 @@ impl Firmware {
                 active && p.sksm_clpc_deadline_ns.is_some(),
             );
             self.classic_power_steady.store(steady, Ordering::Release);
-            (active, action)
+            (
+                active,
+                action,
+                p.clpc_busy.last_exec_permille(),
+                p.clpc_busy.last_max_run_us(),
+            )
         };
         if active {
             self.refresh_sksm_clpc_active();
         }
-        self.apply_classic_clpc_busy(action);
+        self.apply_classic_clpc_busy(action, exec_permille, max_run_us);
     }
 
     pub(super) fn sksm_clpc_busy_clear(&self) {
@@ -1453,7 +1527,7 @@ impl Firmware {
             p.sksm_clpc_deadline_ns = None;
             self.classic_power_steady.store(0, Ordering::Release);
         }
-        self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
+        self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear), 1000, 0);
     }
 
     fn m5_desired_effort(&self, keepalive: bool) -> (u32, u64) {
@@ -1499,13 +1573,36 @@ impl Firmware {
     }
 
     #[inline]
-    pub(crate) fn poke_clpc(&self) {
+    pub(crate) fn poke_clpc_for(&self, compute_only: bool) {
+        let force_override = if self.spec.is_sksm_v26b123() {
+            let now_ns = crate::fence::now_ns();
+            if compute_only {
+                self.clpc_compute_only_until.fetch_max(
+                    now_ns.saturating_add(Self::CLPC_COMPUTE_ONLY_LINGER_NS),
+                    Ordering::AcqRel,
+                );
+            }
+            Some(self.clpc_force_full_state(now_ns))
+        } else {
+            None
+        };
         if self.clpc_raw.load(Ordering::Relaxed) != 0 {
             self.clpc_poking.fetch_add(1, Ordering::SeqCst);
             let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
             if !raw.is_null() {
                 let (effort, seen_waits) = self.m5_desired_effort(false);
-                shim::clpc_poke_effort(raw, effort, seen_waits);
+                match force_override {
+                    Some((force_full, boost_busy)) => {
+                        shim::clpc_poke_effort_forced(
+                            raw,
+                            effort,
+                            seen_waits,
+                            force_full,
+                            boost_busy,
+                        );
+                    }
+                    None => shim::clpc_poke_effort(raw, effort, seen_waits),
+                }
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
@@ -1716,7 +1813,7 @@ impl Firmware {
             self.classic_power_steady.store(0, Ordering::Release);
             p.effective
         };
-        self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
+        self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear), 1000, 0);
         /* The cooling device may still count the GPU as busy. Clearing it needs
          * `classic_cooling`, which this path may not be able to take, so queue a service
          * pass: it sees `ready == false` and clears the load. */
