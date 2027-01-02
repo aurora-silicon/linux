@@ -767,6 +767,8 @@ pub(crate) struct Firmware {
     #[pin]
     held_kills: Mutex<KVec<HeldKill>>,
     kill_beside_at: AtomicU64,
+    /// When a G17P pool placement last found the pool window full (`timer_ns`, 0: never).
+    g17p_pool_pressure_ns: AtomicU64,
     sksm_queues: AtomicU32,
     /// Queues that wait for their first render graph (`Queue::park_retry`).
     first_graph_waits: AtomicU32,
@@ -783,6 +785,8 @@ pub(crate) struct Firmware {
     sksm_park_turn: Mutex<()>,
     #[pin]
     sksm_target_arena: Mutex<VaArena>,
+    /// Device-wide G17P TVB grown-block and grown-heap counters for fair-share admission.
+    g17p_tvb_budget: Arc<crate::target::tvb::G17pTvbBudget>,
     #[pin]
     sksm_pool_arenas: Mutex<[VaArena; 2]>,
     #[pin]

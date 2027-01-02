@@ -159,6 +159,12 @@ pub(crate) fn sksm_pool_windows(
     }
 }
 
+/// Render pairs one render pool serves (`rt::g17p_render_blocks`): every pair of a queue on M5,
+/// one on G17P, where each render pair's graph has a pool of its own.
+pub(crate) fn g17p_pool_pairs(spec: &crate::chip::ChipSpec) -> Result<u8> {
+    if spec.is_m5_family() { u8::try_from(spec.render_pairs()).map_err(|_| EINVAL) } else { Ok(1) }
+}
+
 pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
     let total = u64::try_from(SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total)
         .map_err(|_| E2BIG)?;
@@ -335,6 +341,273 @@ const _: () = {
     assert!(air.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
     assert!(mbp.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
+
+/// How G17P queues with two render pairs place and order their renders (debugfs `cached_pool`),
+/// so that a trial shows the second pair takes renders, why a render went where it did, and
+/// what the pairs wait on each other for. A wait counts only when the kick it names has not yet
+/// retired: one on finished work is not emitted at all.
+pub(crate) struct G17pPairStats {
+    pub(crate) kicks: [AtomicU64; RENDER_PAIRS_MAX],
+    pub(crate) spread: AtomicU64,
+    pub(crate) place_overlap: AtomicU64,
+    pub(crate) place_prefix: AtomicU64,
+    pub(crate) place_load: AtomicU64,
+    pub(crate) ta_waits: AtomicU64,
+    pub(crate) ta_prefix: AtomicU64,
+    pub(crate) ta_overlap: AtomicU64,
+    pub(crate) ta_partial: AtomicU64,
+    pub(crate) prefix_none: AtomicU64,
+    pub(crate) prefix_ta_prev: AtomicU64,
+    pub(crate) prefix_ta_exact: AtomicU64,
+    pub(crate) prefix_frag_prev: AtomicU64,
+    pub(crate) prefix_frag_exact: AtomicU64,
+    pub(crate) siblings: AtomicU64,
+    pub(crate) sibling_light: AtomicU64,
+    pub(crate) sibling_no_room: AtomicU64,
+    pub(crate) sibling_dropped: AtomicU64,
+    pub(crate) sibling_unused: AtomicU64,
+    pub(crate) sibling_no_demand: AtomicU64,
+}
+
+pub(crate) static G17P_PAIR_STATS: G17pPairStats = G17pPairStats {
+    kicks: [const { AtomicU64::new(0) }; RENDER_PAIRS_MAX],
+    spread: AtomicU64::new(0),
+    place_overlap: AtomicU64::new(0),
+    place_prefix: AtomicU64::new(0),
+    place_load: AtomicU64::new(0),
+    ta_waits: AtomicU64::new(0),
+    ta_prefix: AtomicU64::new(0),
+    ta_overlap: AtomicU64::new(0),
+    ta_partial: AtomicU64::new(0),
+    prefix_none: AtomicU64::new(0),
+    prefix_ta_prev: AtomicU64::new(0),
+    prefix_ta_exact: AtomicU64::new(0),
+    prefix_frag_prev: AtomicU64::new(0),
+    prefix_frag_exact: AtomicU64::new(0),
+    siblings: AtomicU64::new(0),
+    sibling_light: AtomicU64::new(0),
+    sibling_no_room: AtomicU64::new(0),
+    sibling_dropped: AtomicU64::new(0),
+    sibling_unused: AtomicU64::new(0),
+    sibling_no_demand: AtomicU64::new(0),
+};
+
+pub(super) fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
+
+impl G17pPairStats {
+    pub(crate) fn rows(&self) -> [(&'static str, u64); 21] {
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        [
+            ("render_pair0_kicks", ld(&self.kicks[0])), ("render_pair1_kicks", ld(&self.kicks[1])),
+            ("render_pair_spread", ld(&self.spread)),
+            ("render_pair_place_overlap", ld(&self.place_overlap)),
+            ("render_pair_place_prefix", ld(&self.place_prefix)),
+            ("render_pair_place_load", ld(&self.place_load)),
+            ("render_pair_ta_waits", ld(&self.ta_waits)),
+            ("render_pair_ta_prefix", ld(&self.ta_prefix)),
+            ("render_pair_ta_overlap", ld(&self.ta_overlap)),
+            ("render_pair_ta_partial", ld(&self.ta_partial)),
+            ("render_prefix_none", ld(&self.prefix_none)),
+            ("render_prefix_ta_prev", ld(&self.prefix_ta_prev)),
+            ("render_prefix_ta_exact", ld(&self.prefix_ta_exact)),
+            ("render_prefix_frag_prev", ld(&self.prefix_frag_prev)),
+            ("render_prefix_frag_exact", ld(&self.prefix_frag_exact)),
+            ("render_pair_siblings", ld(&self.siblings)),
+            ("render_pair_sibling_light", ld(&self.sibling_light)),
+            ("render_pair_sibling_no_room", ld(&self.sibling_no_room)),
+            ("render_pair_sibling_dropped", ld(&self.sibling_dropped)),
+            ("render_pair_sibling_unused", ld(&self.sibling_unused)),
+            ("render_pair_sibling_no_demand", ld(&self.sibling_no_demand)),
+        ]
+    }
+
+    pub(super) fn note_kick(&self, pair: usize) {
+        if let Some(n) = self.kicks.get(pair) { bump(n); }
+    }
+
+    pub(super) fn note_prefix(&self, cmd: &DecodedCmd) {
+        let r = &cmd.render;
+        let kind = |back: u64, prev: &AtomicU64, exact: &AtomicU64| match back {
+            0 => {}
+            b if b == 1 || b >= cmd.rseq => bump(prev),
+            _ => bump(exact),
+        };
+        if r.ta_prior_render == 0 && r.frag_prior_render == 0 { bump(&self.prefix_none); }
+        kind(r.ta_prior_render, &self.prefix_ta_prev, &self.prefix_ta_exact);
+        kind(r.frag_prior_render, &self.prefix_frag_prev, &self.prefix_frag_exact);
+    }
+}
+
+/// How long a G17P second render pair may sit idle before it is given back, with its render pool.
+pub(crate) const G17P_SIBLING_IDLE_NS: u64 = 250_000_000;
+
+/// What a render of a G17P queue with two render pairs waits for on the other pair.
+#[derive(Clone, Copy, Default)]
+pub(super) struct G17pCrossPair {
+    pub(super) ta_fs: [Option<(u32, u64)>; 2],
+    pub(super) other_stamp: Option<u64>,
+}
+
+/// Of two render prefixes counted back from the render with sequence `rseq` (0 none, a count past
+/// the start of the queue every earlier render), the one that names more renders.
+pub(crate) fn wider_prefix(a: u64, b: u64, rseq: u64) -> u64 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (a, _) if a >= rseq => a,
+        (_, b) if b >= rseq => b,
+        (a, b) => a.min(b),
+    }
+}
+
+/// The waits of `cmd` on `other_pair` ([`G17pCrossPair`]). Combines explicit tiling/fragment
+/// prefixes (keeping partial renders ordered behind `frag_prior_render` on the TA kick) with live
+/// attachment-overlap / omitted-attachment safety via [`hal200_fragment_wait`], and returns the
+/// latest depended-on stamp on `other_pair` for restart-replay producer tracking.
+pub(super) fn g17p_other_newest_stamp(
+    q: &Queue, g: &QueueInner, other_pair: usize, other_retired: u64,
+) -> Option<u64> {
+    g.render_log.newest_live(other_pair, other_retired).map(|m| m.stamp).or_else(|| {
+        let st = if other_pair == 0 {
+            q.render_stamp_slot.current_stamp()
+        } else {
+            g.render_sibling.as_ref()?.slot.current_stamp()
+        };
+        (st > other_retired).then_some(st)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn g17p_cross_pair_prefix(
+    render_log: &RenderLog, last: Option<(u32, u64)>,
+    other_newest_stamp: impl FnOnce() -> Option<u64>,
+    rseq: u64, back: u64, other_pair: usize, other_retired: u64, is_replay: bool,
+) -> Option<((u32, u64), Option<u64>)> {
+    let prior = rseq.saturating_sub(1);
+    if back == 0 || prior == 0 { return None; }
+    let target = if back >= rseq { prior } else { rseq - back };
+    if target == 0 { return None; }
+    match render_log.through(target, other_pair) {
+        Through::At(m) if m.stamp <= other_retired => None,
+        Through::At(m) => fs_kick_through(last, Through::At(m)).map(|k| (k, Some(m.stamp))),
+        Through::Newest if is_replay => None,
+        Through::Newest => last.map(|k| (k, other_newest_stamp())),
+        Through::Nothing => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn g17p_fallback_cross_wait(
+    render_log: &RenderLog, last: Option<(u32, u64)>,
+    other_newest_stamp: impl FnOnce() -> Option<u64>,
+    rseq: u64, other_pair: usize, other_busy: bool, other_retired: u64, is_replay: bool,
+) -> (Option<(u32, u64)>, Option<u64>) {
+    let prior = rseq.saturating_sub(1);
+    if !other_busy || prior == 0 {
+        return (None, None);
+    }
+    if is_replay {
+        match render_log.through(prior, other_pair) {
+            Through::At(m) if m.stamp > other_retired => {
+                let kick = fs_kick_through(last, Through::At(m));
+                (kick, kick.map(|_| m.stamp))
+            }
+            _ => (None, None),
+        }
+    } else {
+        (last, last.and_then(|_| other_newest_stamp()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn g17p_cross_pair_overlap(
+    render_log: &RenderLog,
+    other_live: Option<&[Option<LiveRender>]>,
+    last: Option<(u32, u64)>,
+    other_newest_stamp: impl FnOnce() -> Option<u64>,
+    rseq: u64,
+    other_pair: usize,
+    other_busy: bool,
+    other_retired: u64,
+    live_forgotten: u64,
+    is_replay: bool,
+    fp: &Footprint,
+) -> (Option<(u32, u64)>, Option<u64>) {
+    let prior = rseq.saturating_sub(1);
+    if !other_busy || prior == 0 {
+        return (None, None);
+    }
+    if other_retired < live_forgotten {
+        return g17p_fallback_cross_wait(
+            render_log, last, other_newest_stamp, rseq, other_pair, other_busy, other_retired,
+            is_replay,
+        );
+    }
+    let Some(other_live) = other_live else {
+        return (None, None);
+    };
+    match hal200_fragment_wait(other_live, other_retired, 0, prior, fp) {
+        Some((kick, stamp)) => (Some(kick), Some(stamp)),
+        None => (None, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn g17p_cross_pair_waits(
+    q: &Queue, g: &QueueInner, cmd: &DecodedCmd, other_pair: usize, other_busy: bool,
+    other_retired: u64, is_replay: bool, fp: &Footprint,
+) -> G17pCrossPair {
+    let mut w = G17pCrossPair::default();
+    let prior = cmd.rseq.saturating_sub(1);
+    if !other_busy || prior == 0 { return w; }
+    let last = g.last_fs_kick[other_pair];
+    let through = |back: u64| {
+        g17p_cross_pair_prefix(
+            &g.render_log, last, || g17p_other_newest_stamp(q, g, other_pair, other_retired),
+            cmd.rseq, back, other_pair, other_retired, is_replay,
+        )
+    };
+    let mut note_stamp = |st: Option<u64>| {
+        if let Some(st) = st {
+            w.other_stamp = Some(w.other_stamp.map_or(st, |cur| cur.max(st)));
+        }
+    };
+    let ta_only = through(cmd.render.ta_prior_render);
+    let ta_pref = through(wider_prefix(
+        cmd.render.ta_prior_render, cmd.render.frag_prior_render, cmd.rseq,
+    ));
+    if let Some((kick, st)) = ta_pref {
+        w.ta_fs[0] = Some(kick);
+        note_stamp(st);
+    }
+    let partial = w.ta_fs[0].is_some() && ta_only.is_none();
+    let other_live = g.render_live.as_ref().and_then(|live| {
+        let per_pair = live.len().checked_div(q.render_pairs).filter(|&n| n != 0)?;
+        live.get(other_pair * per_pair..(other_pair + 1) * per_pair)
+    });
+    let (ov_kick, ov_stamp) = g17p_cross_pair_overlap(
+        &g.render_log,
+        other_live,
+        last,
+        || g17p_other_newest_stamp(q, g, other_pair, other_retired),
+        cmd.rseq,
+        other_pair,
+        other_busy,
+        other_retired,
+        g.render_live_forgotten[other_pair],
+        is_replay,
+        fp,
+    );
+    if let Some(kick) = ov_kick {
+        w.ta_fs[1] = Some(kick);
+        note_stamp(ov_stamp);
+    }
+    let s = &G17P_PAIR_STATS;
+    if w.ta_fs[0].is_some() { bump(&s.ta_prefix); }
+    if partial { bump(&s.ta_partial); }
+    if w.ta_fs[1].is_some() { bump(&s.ta_overlap); }
+    if w.ta_fs.iter().any(Option::is_some) { bump(&s.ta_waits); }
+    w
+}
 
 pub(super) fn render_wait_on_compute_class(is_m5: bool) -> u64 {
     if is_m5 && !crate::chip::m5_board().g17d_forms { 1 } else { 2 }
@@ -698,16 +971,152 @@ pub(crate) const fn g17p_tvb_auto_target(
 /// can each pass it; firmware grow requests and mesh growth are not limited by it.
 pub(super) const G17P_TVB_ARENA_RESERVE_DIV: u64 = 4;
 
-/// `target` of an automatic G17P heap growth from `blocks`, cut so its extensions (`stride`
-/// bytes of VA per block) fit in the arena's largest free range (`largest_free` of
-/// `arena_bytes`) above the reserve. At most `blocks` when nothing fits.
+/// Measured G17P TVB usage in blocks (`ceil(used_pages / 4)`), clamped to the heap's live
+/// capacity `current_blocks` (firmware cannot allocate more pages than the heap holds).
+pub(crate) const fn g17p_tvb_used_blocks(used_pages: usize, current_blocks: usize) -> usize {
+    let used = used_pages.div_ceil(cmd::G17P_PB_BLOCK_PAGES);
+    if used > current_blocks { current_blocks } else { used }
+}
+
+/// Upper bound on synchronous G17P TVB presizing inside `presize_new_render_sibling` (on the
+/// KICK path). At `G17P_TVB_BLOCKS = 32` and `TVB_EXTENSION_BLOCKS = 64`, adding at most
+/// `512 - 32 = 480` blocks caps worst-case single-KICK presize work to 60 MiB backing / 75 MiB
+/// VA across at most 8 chunks (8 `sync_and_tlbi_fw` calls); any further growth up to
+/// `fair_share` happens incrementally via Pair 1's own `prepare_tvb_unlocked`.
+pub(crate) const G17P_SIBLING_PRESIZE_MAX_BLOCKS: usize = 512;
+
+/// Minimum heap divisor for G17P fair-share TVB capping: reserve half the arena for a sibling
+/// only when a dual-pair queue holds, has claimed, or recently demanded (`join == None`) a
+/// second pair, so serialized single-pair streams keep full arena headroom.
+pub(crate) const fn g17p_tvb_min_heaps(
+    render_pairs: usize, has_sibling: bool, sibling_claimed: bool, indep_demand_recent: bool,
+) -> usize {
+    if render_pairs > 1 && (has_sibling || sibling_claimed || indep_demand_recent) { 2 } else { 1 }
+}
+
+/// Fair-share automatic G17P TVB cap across `competing_heaps` grown/growing render graphs (at
+/// least `min_heaps`). Moving blocks between `free_bytes` and `grown_blocks * stride` leaves
+/// `(free_bytes + grown_bytes) - reserve` invariant across live grow/shrink transitions;
+/// quarantined graphs have already left `grown_blocks` while still occupying `sksm_target_arena`,
+/// which conservatively lowers the share until quarantine drains.
+pub(crate) const fn g17p_tvb_fair_share(
+    base_blocks: usize, arena_bytes: u64, free_bytes: u64, stride: u64,
+    grown_blocks: usize, competing_heaps: usize, min_heaps: usize,
+) -> usize {
+    if stride == 0 { return usize::MAX; }
+    let reserve = arena_bytes / G17P_TVB_ARENA_RESERVE_DIV;
+    let heaps = if competing_heaps > min_heaps { competing_heaps } else { min_heaps };
+    let heaps = if heaps == 0 { 1 } else { heaps } as u64;
+    let grown_bytes = (grown_blocks as u64).saturating_mul(stride);
+    let pool_bytes = free_bytes.saturating_add(grown_bytes).saturating_sub(reserve);
+    let share = pool_bytes / stride / heaps;
+    if share > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        base_blocks.saturating_add(share as usize)
+    }
+}
+
+/// `target` of an automatic G17P heap growth from `blocks`, cut to chunk-usable free space above
+/// the arena reserve (`min(free_bytes - reserve, chunk_free_bytes)`) and to `fair_share` across
+/// grown/growing render graphs (matching `drm/asahi` `growth_target`). `G17P_MESH_TVB_BLOCKS`
+/// and firmware `reply_tvb` grow requests are not capped here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) const fn g17p_tvb_host_room(
-    target: usize, blocks: usize, arena_bytes: u64, largest_free: u64, stride: u64,
+    target: usize, blocks: usize, base_blocks: usize, arena_bytes: u64,
+    free_bytes: u64, chunk_free_bytes: u64, stride: u64,
+    grown_blocks: usize, competing_heaps: usize, min_heaps: usize,
 ) -> usize {
     if target <= blocks || stride == 0 { return target; }
-    let room = largest_free.saturating_sub(arena_bytes / G17P_TVB_ARENA_RESERVE_DIV) / stride;
-    let want = (target - blocks) as u64;
-    if room >= want { target } else { blocks + room as usize }
+    let reserve = arena_bytes / G17P_TVB_ARENA_RESERVE_DIV;
+    let above_reserve = free_bytes.saturating_sub(reserve);
+    let usable = if above_reserve < chunk_free_bytes { above_reserve } else { chunk_free_bytes };
+    let room = usable / stride;
+    let phys = if room > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        blocks.saturating_add(room as usize)
+    };
+    let fair = g17p_tvb_fair_share(
+        base_blocks, arena_bytes, free_bytes, stride, grown_blocks, competing_heaps, min_heaps,
+    );
+    let cap = if phys < fair { phys } else { fair };
+    let capped = if target < cap { target } else { cap };
+    if capped < blocks { blocks } else { capped }
+}
+
+/// Target TVB block count for a newly claimed G17P sibling pair when Pair 0 has `pair0_blocks`
+/// (base `base_blocks`, measured peak `pair0_peak_blocks <= pair0_blocks`).
+///
+/// - If Pair 0 has not grown (`pair0_blocks <= base_blocks`), returns `Some(base_blocks)`.
+/// - Otherwise, verifies that Pair 1's `fair_share` and chunk-usable room above the reserve can
+///   support Pair 1 growing to at least `min_healthy = min(floor(4 * est_peak / 3) + 1, pair0_blocks)`
+///   (leaving > 25% headroom clear of [`g17p_sibling_tvb_starved`], preventing spawn/drop loops).
+/// - Bounds the synchronous KICK-path presize to `min(max(2 * est_peak, base_blocks + 1),
+///   pair0_blocks, fair_share, G17P_SIBLING_PRESIZE_MAX_BLOCKS)` so a single KICK allocates at
+///   most 60 MiB / 8 chunks, while Pair 1's own automatic growth covers any larger working set
+///   incrementally up to `fair_share`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn g17p_sibling_tvb_target(
+    pair0_blocks: usize, pair0_peak_blocks: usize, base_blocks: usize,
+    arena_bytes: u64, free_bytes: u64, chunk_free_bytes: u64, stride: u64,
+    grown_blocks: usize, next_heaps: usize, min_heaps: usize,
+) -> Option<usize> {
+    if pair0_blocks <= base_blocks {
+        return Some(base_blocks);
+    }
+    let fair = g17p_tvb_fair_share(
+        base_blocks, arena_bytes, free_bytes, stride, grown_blocks, next_heaps, min_heaps,
+    );
+    let est_peak = if pair0_peak_blocks > 0 {
+        if pair0_peak_blocks < pair0_blocks { pair0_peak_blocks } else { pair0_blocks }
+    } else {
+        pair0_blocks.div_ceil(3)
+    };
+    let healthy_ceiling = (est_peak.saturating_mul(4) / 3).saturating_add(1);
+    let min_healthy = if healthy_ceiling < pair0_blocks { healthy_ceiling } else { pair0_blocks };
+    if fair <= base_blocks || fair < min_healthy {
+        return None;
+    }
+    let two_x = est_peak.saturating_mul(2);
+    let min_grow = base_blocks.saturating_add(1);
+    let need = if two_x > min_grow { two_x } else { min_grow };
+    let cap_p0 = if need < pair0_blocks { need } else { pair0_blocks };
+    let cap_fair = if cap_p0 < fair { cap_p0 } else { fair };
+    let want = if cap_fair < G17P_SIBLING_PRESIZE_MAX_BLOCKS {
+        cap_fair
+    } else {
+        G17P_SIBLING_PRESIZE_MAX_BLOCKS
+    };
+    if want <= base_blocks {
+        return None;
+    }
+    let check_room = if min_healthy > want { min_healthy } else { want };
+    let room = g17p_tvb_host_room(
+        check_room, base_blocks, base_blocks, arena_bytes, free_bytes, chunk_free_bytes,
+        stride, grown_blocks, next_heaps, min_heaps,
+    );
+    if room >= check_room { Some(want) } else { None }
+}
+
+/// Whether an active G17P sibling pair whose automatic TVB growth could not advance is genuinely
+/// TVB-starved behind Pair 0 and should be dropped under `SiblingDrop::Pressure`.
+///
+/// - A sibling already at or above `pair0_blocks` is not starved behind Pair 0.
+/// - A sibling still stuck at `base_blocks` while Pair 0 has grown is starved.
+/// - Once grown above `base_blocks`, require >= 75% occupancy (`used_blocks * 4 >= blocks * 3`,
+///   leaving < 25% headroom) so transient `Defer`s or small `fair_share` shifts while the sibling
+///   still has >= 25% headroom above its measured peak defer cleanly instead of oscillating.
+pub(crate) const fn g17p_sibling_tvb_starved(
+    blocks: usize, base_blocks: usize, pair0_blocks: usize, used_blocks: usize,
+) -> bool {
+    if pair0_blocks <= blocks {
+        return false;
+    }
+    if blocks <= base_blocks {
+        return true;
+    }
+    used_blocks.saturating_mul(4) >= blocks.saturating_mul(3)
 }
 
 pub(crate) const fn tvb_auto_step(
@@ -751,7 +1160,7 @@ impl PendingExtensions<'_> {
                 core::mem::forget(ext);
             }
         }
-        growth.grown += added;
+        growth.add_grown(added);
     }
 }
 

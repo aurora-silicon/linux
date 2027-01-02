@@ -827,7 +827,8 @@ pub(crate) fn park_idle_queue(fw: &Firmware, exclude: *const Queue, park: Park) 
             let Some(sr) = g.sksm_render.take() else { return false; };
             g.last_fs_kick[0] = None;
             g.render_order[0] = 0;
-            g.forget_live(0, q.spec.render_pairs());
+            g.forget_live(0, q.render_pairs, 0);
+            g.render_log.clear_pair(0);
             /* The queue's render graph quota entry goes back with the graph: a parked queue
              * claims one again at its next render, as at its first. */
             let mut claim = g.sksm_render_claim.take();
@@ -1160,6 +1161,25 @@ pub(super) unsafe extern "C" fn sksm_tvb_idle_work_cb(ctx: *mut core::ffi::c_voi
     // SAFETY: `ctx` is the live `Queue` owned until `delayed_work_destroy` finishes in `drop`.
     let q = unsafe { &*ctx.cast::<Queue>() };
     q.run_tvb_idle_shrink();
+}
+
+/// Resolve the backoff duration and updated idle-drop streak under `Queue::inner`,
+/// honoring an explicit `backoff` override first and `SiblingDrop::Pressure` second
+/// so an `Idle` -> `Pressure` upgrade before locking is never misclassified as idle.
+pub(super) fn resolve_sibling_drop_backoff(
+    explicit_backoff: Option<u64>,
+    drop_reason: SiblingDrop,
+    streak: u8,
+    renders: u32,
+) -> (u64, u8) {
+    if let Some(backoff) = explicit_backoff {
+        return (backoff, streak);
+    }
+    if drop_reason == SiblingDrop::Pressure {
+        return (RENDER_SIBLING_BACKOFF_NS, streak);
+    }
+    let next = g17p_sibling_drop_streak(streak, renders);
+    (g17p_sibling_drop_backoff(next.saturating_sub(1)), next)
 }
 
 impl Queue {
@@ -1599,10 +1619,16 @@ impl Queue {
     /// Gives idle second render graphs back while the open queues want more graphs than there are,
     /// at most `max` of them.
     pub(super) fn reclaim_render_siblings(&self, max: usize) {
+        if !self.fw.is_healthy() {
+            return;
+        }
+        /* Releasing render graphs issues firmware requests: never while it sleeps. */
+        let Some(_gate) = self.fw.try_enter_kick_gate() else { return; };
         type Reclaimed = (RenderSibling, Arc<Vm>, Arc<Firmware>, SksmReleaseFailure);
         let mut reclaimed: KVec<Reclaimed> =
             KVec::with_capacity(crate::fw::SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL).unwrap_or_default();
         let mut overflow: Option<Reclaimed> = None;
+        let until = shim::timer_ns().saturating_add(RENDER_SIBLING_BACKOFF_NS);
         {
             let mut owners = self.fw.render_sibling_owners().lock();
             'outer: for bound in [false, true] {
@@ -1615,32 +1641,23 @@ impl Queue {
                     let q = unsafe { &*owners[i].0 };
                     let taken = match q.inner.try_lock() {
                         Some(mut g)
-                            if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1)
+                            if bound
+                                && q.render_sibling_vacatable(&g, q.spec.is_m5_family())
                                 && !g.render_sibling.as_ref().is_some_and(|sib| {
                                     render_sibling_pinned(
                                         sib.graph.bulk.is_some(), q.g17p_claimed(true),
                                     )
-                                })
-                                && (q.spec.is_m5_family() || !g.kept_any()) => {
-                            // The firmware may still have to read an install item or settle
-                            // stamps / free-list counters on a sibling graph.
-                            if g.render_sibling.as_ref().is_some_and(|s| {
-                                !render_sibling_vacatable(
-                                    s.graph.items_consumed(),
-                                    s.graph.is_drained(),
-                                    s.graph.pool_settled(),
-                                )
-                            }) {
-                                i += 1;
-                                continue;
-                            }
+                                }) =>
+                        {
                             // Kept stamps stay in flight until take_set. It queues
                             // the replay under this same lock before releasing it.
                             g.render_sibling_claimed = false;
-                            g.last_fs_kick[1] = None;
-                            g.render_order[1] = 0;
-                            g.forget_live(1, q.render_pairs);
-                            g.render_log.clear_pair(1);
+                            if !q.spec.is_m5_family() {
+                                g.render_sibling_backoff_until = until;
+                            }
+                            if g.forget_sibling(q.render_pairs) && !q.spec.is_m5_family() {
+                                bump(&G17P_PAIR_STATS.sibling_unused);
+                            }
                             let sib = g.take_render_sibling();
                             let failure = sksm_release_failure(
                                 q.spec.is_m5_family(),
@@ -1654,6 +1671,26 @@ impl Queue {
                             );
                             q.sync_has_sibling_stamps(&g);
                             Some((sib, q.vm.clone(), q.fw.clone(), failure))
+                        }
+                        Some(mut g)
+                            if !bound
+                                && g.render_sibling.is_none()
+                                && g.render_sibling_claimed
+                                && g.closed == Closed::Open
+                                && !g.destroyed
+                                && !q.render_busy(&g, 1)
+                                && (q.spec.is_m5_family() || !g.kept_any())
+                                && !q.g17p_claimed(true) =>
+                        {
+                            g.render_sibling_claimed = false;
+                            if !q.spec.is_m5_family() {
+                                g.render_sibling_backoff_until = until;
+                            }
+                            if g.forget_sibling(q.render_pairs) && !q.spec.is_m5_family() {
+                                bump(&G17P_PAIR_STATS.sibling_unused);
+                            }
+                            q.sync_has_sibling_stamps(&g);
+                            Some((None, q.vm.clone(), q.fw.clone(), SksmReleaseFailure::NONE))
                         }
                         _ => None,
                     };
@@ -1687,6 +1724,112 @@ impl Queue {
             }
             sib.slot.drain_retired_timestamps();
         }
+    }
+
+    /// Run on one render pair for a while: drop the claim on a second one
+    /// ([`RENDER_SIBLING_BACKOFF_NS`], or doubling [`g17p_tvb_pressure_backoff`] after repeated
+    /// G17P TVB presize failures).
+    pub(super) fn back_off_render_sibling(&self) {
+        {
+            let mut g = self.inner.lock();
+            if g.render_sibling.is_some() { return; }
+            g.render_sibling_claimed = false;
+            let delay = if g.render_sibling_tvb_pressure {
+                g.render_sibling_tvb_pressure = false;
+                g17p_tvb_pressure_backoff(g.render_sibling_tvb_pressure_streak.saturating_sub(1))
+            } else {
+                RENDER_SIBLING_BACKOFF_NS
+            };
+            g.render_sibling_backoff_until = shim::timer_ns().saturating_add(delay);
+        }
+        self.unclaim_render_sibling_if_unclaimed();
+    }
+
+    /// Whether `g`'s second render pair is idle, drained, and safe to release.
+    pub(super) fn render_sibling_vacatable(&self, g: &QueueInner, allow_claimed: bool) -> bool {
+        if g.closed != Closed::Open || g.destroyed || self.render_busy(g, 1) {
+            return false;
+        }
+        if !self.spec.is_m5_family() && g.kept_any() {
+            return false;
+        }
+        if !allow_claimed && self.g17p_claimed(true) {
+            return false;
+        }
+        g.render_sibling.as_ref().is_some_and(|sib| {
+            render_sibling_vacatable(
+                sib.graph.items_consumed(),
+                sib.graph.is_drained(),
+                sib.graph.pool_settled(),
+            ) && !sib.graph.ctx.killed()
+                && !self.fw.channel_ack_pending(&sib.graph.qids(), true)
+                && !sib.slot.traversal_running()
+                && sib.slot.kept_since().is_none()
+        })
+    }
+
+    /// Give back this queue's second render pair if it has no render in flight, and back off
+    /// for `backoff` ns, or, for one given back because it sat idle (`None`), for
+    /// [`g17p_sibling_drop_backoff`] of the idle give-backs in a row. Whether it was given back.
+    pub(super) fn drop_idle_render_sibling(&self, backoff: Option<u64>) -> bool {
+        if !self.fw.is_healthy() { return false; }
+        /* Releasing a render graph issues a firmware request: never while it sleeps. */
+        let Some(_gate) = self.fw.try_enter_kick_gate() else { return false; };
+        if !self.fw.is_healthy() { return false; }
+        let (taken, unused, failure) = {
+            let mut g = self.inner.lock();
+            if g.render_sibling.is_none() {
+                g.render_sibling_drop = SiblingDrop::None;
+                return false;
+            }
+            if !self.render_sibling_vacatable(&g, true) { return false; }
+            g.render_sibling_claimed = false;
+            let tvb_pressure = g.render_sibling_tvb_pressure;
+            g.render_sibling_tvb_pressure = false;
+            let explicit = backoff.or_else(|| {
+                (g.render_sibling_drop == SiblingDrop::Pressure && tvb_pressure).then(|| {
+                    g17p_tvb_pressure_backoff(
+                        g.render_sibling_tvb_pressure_streak.saturating_sub(1),
+                    )
+                })
+            });
+            let (backoff, next_streak) = resolve_sibling_drop_backoff(
+                explicit,
+                g.render_sibling_drop,
+                g.render_sibling_drop_streak,
+                g.render_sibling_renders,
+            );
+            if !tvb_pressure && g.render_sibling_renders >= 64 {
+                g.render_sibling_tvb_pressure_streak = 0;
+            }
+            g.render_sibling_drop_streak = next_streak;
+            g.render_sibling_backoff_until = shim::timer_ns().saturating_add(backoff);
+            let unused = g.forget_sibling(self.render_pairs);
+            let sib = g.take_render_sibling();
+            let failure = sksm_release_failure(
+                self.spec.is_m5_family(),
+                [],
+                sib.as_ref().map(|s| s.slot.timed_out()),
+                [
+                    self.stamp_slot.traversal_running(),
+                    g.sksm_siblings.iter().any(|s| s.slot.traversal_running()),
+                ],
+                self.sksm_ctx.as_ref().is_some_and(|c| c.traversal_spared()),
+            );
+            self.sync_has_sibling_stamps(&g);
+            (sib, unused, failure)
+        };
+        self.unclaim_render_sibling_if_unclaimed();
+        let Some(mut sib) = taken else { return false; };
+        if self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, failure) {
+            self.vm.note_quarantine();
+        }
+        sib.slot.drain_retired_timestamps();
+        if !self.spec.is_m5_family() {
+            bump(&G17P_PAIR_STATS.sibling_dropped);
+            if unused { bump(&G17P_PAIR_STATS.sibling_unused); }
+        }
+        true
     }
 
     pub(super) fn release_context(
@@ -2100,6 +2243,7 @@ impl Queue {
              * either publishes before this takes everything or finds the queue closed. */
             if self.g17p_claimed(false) || self.g17p_claimed(true) { return Some(Next::Later); }
             if !g.closed.close(true) { return None; }
+            g.render_sibling_claimed = false;
             g.mesh_ticket = [None, None];
             let held = g.take_held();
             self.sync_has_sibling_stamps(&g);
@@ -2107,6 +2251,7 @@ impl Queue {
         };
         self.budget.close();
         self.cancel_backlog(EIO);
+        self.unclaim_render_sibling();
         self.unclaim_g17p_pools();
         let released = self.release_held(held);
         let quarantined = released.quarantined_vm;

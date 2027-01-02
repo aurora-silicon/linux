@@ -1836,7 +1836,17 @@ mod suite {
             spec.render_pairs() => 1,
             spec.max_tile_buffer_bytes => 49152
         );
+        /* Two render pairs on the 32-core four-cluster part only; one on the 40-core part and
+         * on T6040. */
+        let t6040 = ok!(chip::lookup_by_id(0x6040));
+        eqs!(
+            spec.queue_render_pairs(4, 32) => 2,
+            spec.queue_render_pairs(4, 40) => 1,
+            spec.queue_render_pairs(2, 16) => 1,
+            t6040.queue_render_pairs(2, 20) => 1
+        );
         checks!(
+            spec.has_flag(chip::CHIP_F_RENDER_ATTACHMENTS),
             spec.is_sksm_v26b123(),
             fw::sksm_v26b123_defer_eps(spec),
             fw::sksm_v26b123_defer_eps(ok!(chip::lookup_by_id(0x6040))),
@@ -1924,6 +1934,8 @@ mod suite {
             pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
             tvb4.firmware_step(48) => 32
         );
+        /* Each G17P render pair's graph has a pool of its own: no extra scratch per pair. */
+        eqs!(ok!(queue::g17p_pool_pairs(spec)) => 1);
     }
 
     #[test]

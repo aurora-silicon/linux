@@ -2021,12 +2021,17 @@ impl ChipSpec {
         self.is_sksm_v26b123() && clusters >= 4 && cores <= 32
     }
 
-    /// A physical second pair needs both the firmware wait path and attachment
-    /// tracking. Keep the capability off until the complete graph is qualified.
+    /// Render pairs one command queue may hold for a GPU of `clusters` clusters and `cores`
+    /// enabled cores: two on the 32-core four-cluster T6041 with 26B123 firmware, one on 40-core
+    /// and other HAL200 chips.
     pub(crate) fn queue_render_pairs(&self, clusters: u32, cores: u32) -> usize {
-        if self.cmd_abi == CmdAbi::SksmHal200 && self.firmware_render_cross_waits()
-            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS) && self.wide_pb(clusters, cores)
-            && cores == 32 && clusters == 4 {
+        if self.cmd_abi == CmdAbi::SksmHal200
+            && self.firmware_render_cross_waits()
+            && self.has_flag(CHIP_F_RENDER_ATTACHMENTS)
+            && self.wide_pb(clusters, cores)
+            && cores == 32
+            && clusters == 4
+        {
             2
         } else {
             self.render_pairs()
@@ -3054,6 +3059,7 @@ pub(crate) static CHIPS: [ChipSpec; 24] = [
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
             | CHIP_F_T6040_CAL
+            | CHIP_F_RENDER_ATTACHMENTS
             | CHIP_F_RENDER_CROSS_WAITS,
         100,
         None,

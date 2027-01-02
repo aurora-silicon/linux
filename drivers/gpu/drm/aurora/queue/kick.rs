@@ -996,6 +996,7 @@ impl Queue {
                     let mut render_layout: Option<SksmTargetLayout> = None;
                     let mut mesh_storage = 0u64;
                     let mut rend_pair = 0usize;
+                    let mut rend_held = 1usize;
                     let mut classic_render = None;
                     if self.spec.is_classic() {
                         if is_compute {
@@ -1060,9 +1061,12 @@ impl Queue {
                                 let sib = g.render_sibling.as_ref().ok_or(ENODEV)?;
                                 if !core::ptr::eq(&*sib.slot, &**slot) { return Err(ENODEV); }
                                 rend_pair = 1;
+                                rend_held = 2;
+                            } else {
+                                rend_held = if g.render_sibling.is_some() { 2 } else { 1 };
                             }
                         } else {
-                            rend_pair = self.choose_sksm_render_pair(
+                            (rend_pair, rend_held) = self.choose_sksm_render_pair(
                                 &mut g, cmd, &layout, &cmds, ci, ring_prod.is_some(),
                                 &mut unclaim_sibling,
                             )?;
@@ -1123,7 +1127,9 @@ impl Queue {
                         } else {
                             (
                                 &*rend_slot,
-                                render_depth(self.spec.is_m5_family(), self.render_pairs),
+                                sksm_render_window_depth(
+                                    self.spec.is_m5_family(), self.render_pairs, rend_held,
+                                ),
                             )
                         };
                         if slot_ref.in_flight() >= cap {
@@ -1371,13 +1377,25 @@ impl Queue {
                             g.last_sksm_reset_gen = prep_rgen;
                             self.keep_surviving_kicks(&mut g);
                             let pairs = self.render_pairs;
-                            g.forget_live(0, pairs);
-                            g.forget_live(1, pairs);
+                            let pair0_stamp = if self.render_stamp_slot.in_flight() > 0 {
+                                self.render_stamp_slot.current_stamp()
+                            } else {
+                                0
+                            };
+                            let sib_stamp = g.render_sibling.as_ref().map_or(0, |sib| {
+                                if sib.slot.in_flight() > 0 {
+                                    sib.slot.current_stamp()
+                                } else {
+                                    0
+                                }
+                            });
+                            g.forget_live(0, pairs, pair0_stamp);
+                            g.forget_live(1, pairs, sib_stamp);
                         }
                         if !self.spec.is_m5_family() {
-                            if let Some(dep) =
-                                self.g17p_missing_kick_wait(&g, cmd, is_compute, rend_pair)
-                            {
+                            if let Some(dep) = self.g17p_missing_kick_wait(
+                                &mut g, cmd, is_compute, rend_pair, replay.is_some(),
+                            ) {
                                 if !shim::fence_is_signaled(dep.raw()) {
                                     blocked = Some((ci, tmp_cons, Some(dep), KeepReason::Replay));
                                     continue 'cmds;
@@ -1845,10 +1863,15 @@ impl Queue {
                             }
                         }
                     } else {
+                        let ta_pairs = if self.spec.is_m5_family() {
+                            self.render_pairs
+                        } else {
+                            rend_held
+                        };
                         self.submit_sksm_render(
                             &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd,
                             &cmds, ci, &mut stamp_prep, &mut room, &mut room2, &rend_slot,
-                            rend_pair, wn, wn_share, &mut render_wn, &mut render_power,
+                            rend_pair, ta_pairs, wn, wn_share, &mut render_wn, &mut render_power,
                             render_layout, mesh_storage, prep_rgen, drained, long, has_replay,
                         )?
                     };

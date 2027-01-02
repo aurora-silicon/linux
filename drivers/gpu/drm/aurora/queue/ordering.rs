@@ -10,6 +10,46 @@ pub(super) const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX + F
 const _: () = assert!(OUT_LEAVES == 8);
 pub(super) const SIBLING_MIN_IN_FLIGHT: usize = 2;
 pub(super) const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
+/// How long a G17P queue whose second render pair could not get or keep its render pool, or
+/// gave it back under pool pressure, runs on one pair before it asks for one again.
+pub(super) const RENDER_SIBLING_BACKOFF_NS: u64 = 1_000_000_000;
+/// How long a G17P queue whose idle second render pair was given back
+/// ([`G17P_SIBLING_IDLE_NS`]) runs on one pair before it may claim one again: its renders kept
+/// to the first pair, and a rebuilt pair costs a graph and a whole render pool.
+const G17P_SIBLING_DROP_BACKOFF_NS: u64 = 4_000_000_000;
+/// Idle give-backs in a row after which the backoff stops doubling (4 s << 4 = 64 s).
+const G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX: u8 = 4;
+/// Renders a G17P second pair must have taken before its idle give-back resets the backoff.
+const G17P_SIBLING_USEFUL_RENDERS: u32 = 64;
+
+/// How long a G17P queue waits before it may claim a second render pair again after the
+/// `streak`th idle give-back in a row of a second pair that took fewer than
+/// [`G17P_SIBLING_USEFUL_RENDERS`] renders: 4 s, doubling up to 64 s.
+pub(crate) const fn g17p_sibling_drop_backoff(streak: u8) -> u64 {
+    let shift = if streak > G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX {
+        G17P_SIBLING_DROP_BACKOFF_SHIFT_MAX
+    } else { streak };
+    G17P_SIBLING_DROP_BACKOFF_NS << shift
+}
+/// The idle give-back streak after a second pair that took `renders` renders was given back.
+pub(crate) const fn g17p_sibling_drop_streak(streak: u8, renders: u32) -> u8 {
+    if renders >= G17P_SIBLING_USEFUL_RENDERS { 0 } else { streak.saturating_add(1) }
+}
+
+/// Whether a G17P render placed on one pair would go to a second, idle pair if the queue held
+/// one ([`render_pair`] with that pair added): only then is a second pair worth its graph and
+/// pool. Serialized streams (`join.is_some()`) never claim a sibling: spilling a dependent render
+/// onto Pair 1 forces `g17p_cross_pair_waits` TA serialization behind Pair 0's FS anyway.
+pub(crate) fn g17p_sibling_demand(
+    pair0: (usize, u64, bool), depth: usize, join: Option<usize>, burst: impl FnOnce() -> bool,
+) -> bool {
+    if join.is_some() {
+        return false;
+    }
+    let pairs = [pair0, (0, 0, false)];
+    render_pair(&pairs, depth, None, false) == 1
+        || (burst() && render_pair(&pairs, depth, None, true) == 1)
+}
 pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
     (if is_m5 { shared } else { local }) as u32
 }
@@ -80,8 +120,35 @@ pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
 
+/// Parameter-buffer cluster affinity for `pair`: M5 names `pair % clusters` in both
+/// `pb_graph + 0x10` and `ta[0x01c]`; HAL200/G17P leaves both at zero.
+pub(crate) fn sksm_render_cluster_affinity(spec: &ChipSpec, pair: usize, clusters: u32) -> u32 {
+    if spec.is_m5_family() {
+        render_cluster_affinity(pair, clusters)
+    } else {
+        0
+    }
+}
+
 pub(crate) const fn render_depth(is_m5: bool, pairs: usize) -> usize {
     if pairs > 1 { 32 } else { sksm_render_slots(is_m5) }
+}
+
+/// Active render window depth for a queue configured with `render_pairs` and currently holding
+/// `held` usable pairs: G17P widens single-pair admission to `render_depth(false, 1) = 36` while
+/// no sibling is active and narrows to `32` with a sibling; M5 preserves `render_pairs`-based
+/// depth (`32` on dual-pair queues).
+pub(crate) const fn sksm_render_window_depth(
+    is_m5: bool, render_pairs: usize, held: usize,
+) -> usize {
+    render_depth(is_m5, if is_m5 { render_pairs } else { held })
+}
+
+/// Exponential backoff after repeated G17P sibling TVB pressure drops (`1 s` doubling up to
+/// `64 s`) so sustained multi-client arena contention does not spin rebuild cycles.
+pub(crate) const fn g17p_tvb_pressure_backoff(streak: u8) -> u64 {
+    let shift = if streak > 6 { 6 } else { streak };
+    RENDER_SIBLING_BACKOFF_NS.saturating_mul(1u64 << shift)
 }
 
 pub(crate) fn cross_pair_prior(cmd: &DecodedCmd, exact: bool) -> Option<u64> {
@@ -462,6 +529,22 @@ pub(crate) fn render_pair(
     pairs.iter().enumerate().min_by_key(|&(i, p)| (p.0, u64::MAX - p.1, i)).map_or(0, |(i, _)| i)
 }
 
+/// Like [`render_pair`], but when `spill_join` is `false` (G17P), a render with `join == Some(p)`
+/// stays on `p` even at `depth` instead of spilling onto the sibling, where
+/// `g17p_cross_pair_waits` would serialize TA behind `p`'s FS and `g17p_prefix_pair` would follow
+/// the spilled render onto the sibling for subsequent frames.
+pub(crate) fn render_pair_for(
+    pairs: &[(usize, u64, bool)], depth: usize, join: Option<usize>, spread: bool,
+    spill_join: bool,
+) -> usize {
+    if !spill_join {
+        if let Some(p) = join.filter(|&p| p < pairs.len()) {
+            return p;
+        }
+    }
+    render_pair(pairs, depth, join, spread)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Footprint {
     pub(super) ranges: ring::Attachments,
@@ -588,14 +671,16 @@ pub(crate) struct LiveRender {
 // all earlier fragments. A prefix does not cover later attachment aliases.
 // An omitted attachment list supplies no proof that tile stores are disjoint.
 pub(super) fn hal200_fragment_wait(
-    pair: &[Option<LiveRender>], retired: u64, prefix: u64, footprint: &Footprint,
+    pair: &[Option<LiveRender>], retired: u64, prefix: u64, max_ord: u64, footprint: &Footprint,
 ) -> Option<((u32, u64), u64)> {
-    pair.iter().flatten().filter(|e| e.stamp > retired).filter(|e| {
-        (prefix != 0 && e.ord <= prefix)
-            || footprint.ranges.count == 0
-            || e.footprint.ranges.count == 0
-            || footprint.overlaps(&e.footprint)
-    }).max_by_key(|e| e.stamp).map(|e| (e.fs_kick, e.stamp))
+    pair.iter().flatten()
+        .filter(|e| e.stamp > retired && (max_ord == 0 || e.ord <= max_ord))
+        .filter(|e| {
+            (prefix != 0 && e.ord <= prefix)
+                || footprint.ranges.count == 0
+                || e.footprint.ranges.count == 0
+                || footprint.overlaps(&e.footprint)
+        }).max_by_key(|e| e.stamp).map(|e| (e.fs_kick, e.stamp))
 }
 
 pub(super) fn prior_fragment(
@@ -626,7 +711,7 @@ pub(crate) fn render_join<'a>(
 }
 
 pub(crate) fn clear_live_render_pair(live: &mut [Option<LiveRender>], pair: usize, pairs: usize) {
-    let per_pair = render_depth(true, pairs);
+    let Some(per_pair) = live.len().checked_div(pairs).filter(|&n| n != 0) else { return; };
     if pair < pairs {
         if let Some(slot) = live.get_mut(pair * per_pair..(pair + 1) * per_pair) {
             slot.fill(None);
@@ -638,7 +723,7 @@ pub(crate) fn find_live_render_overlap(
     live: &[Option<LiveRender>], pairs: usize, retired: [u64; RENDER_PAIRS_MAX],
     footprint: &Footprint, pair: Option<usize>, after: u64,
 ) -> Option<(usize, (u32, u64), u64)> {
-    let per_pair = render_depth(true, pairs);
+    let per_pair = live.len().checked_div(pairs).filter(|&n| n != 0)?;
     let entries = live.iter().enumerate().filter_map(|(i, e)| {
         let p = i / per_pair;
         if p >= pairs || p >= RENDER_PAIRS_MAX { return None; }
@@ -752,6 +837,14 @@ impl RenderLog {
     ) -> Option<(u32, u64)> {
         if overlap.is_some() && overlap == last { return last; }
         overlap.max(fs_kick_through(last, self.through(target, pair)))
+    }
+    /// The newest render of `pair` in the log whose stamp is past `retired`: still in flight.
+    /// The log holds more renders than both pairs can have in flight, so none older is.
+    pub(crate) fn newest_live(&self, pair: usize, retired: u64) -> Option<RenderMark> {
+        let floor = self.newest.saturating_sub(RENDER_LOG as u64);
+        self.marks.iter()
+            .filter(|m| m.seq > floor && usize::from(m.pair) == pair && m.stamp > retired)
+            .max_by_key(|m| m.seq).copied()
     }
     pub(crate) fn clear_pair(&mut self, pair: usize) {
         for m in self.marks.iter_mut() {
@@ -967,6 +1060,53 @@ pub(crate) fn g17p_uncovered_render_fence(
             slot.latest_pending()
         }
     }
+}
+
+pub(crate) fn g17p_uncovered_kick_fence(
+    slot: &StampSlot, last_kick: Option<(u32, u64)>, kick: (u32, u64), stamp: u64,
+) -> Option<Fence> {
+    if last_kick.is_some_and(|(qid, ts)| qid == kick.0 && ts >= kick.1)
+        && !slot.has_recovery_cancelled_through(stamp)
+    {
+        return None;
+    }
+    slot.pending_fence(stamp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn g17p_uncovered_overlap_wait(
+    render_log: &RenderLog,
+    other_live: Option<&[Option<LiveRender>]>,
+    slot: &StampSlot,
+    last_kick: Option<(u32, u64)>,
+    rseq: u64,
+    other_pair: usize,
+    live_forgotten: u64,
+    mut fp: Option<&mut Footprint>,
+    fill_fp: impl FnOnce(&mut Footprint),
+) -> Option<Fence> {
+    let prior = rseq.saturating_sub(1);
+    if prior == 0 {
+        return None;
+    }
+    let other_retired = slot.retired_lockless();
+    let has_live = other_live
+        .is_some_and(|live| live.iter().flatten().any(|e| e.stamp > other_retired));
+    if slot.has_recovery_cancelled() || !has_live || other_retired < live_forgotten {
+        // `forget_live()` cleared `other_pair`'s footprints across a reset while
+        // `other_pair` still has in-flight renders, or an older recovery-cancelled
+        // render was cleared from `other_live` while a newer live render landed:
+        // bound the fallback by `rseq - 1`.
+        let through = render_log.through(prior, other_pair);
+        return g17p_uncovered_render_fence(slot, last_kick, through);
+    }
+    let Some(fp) = fp.as_deref_mut() else {
+        let through = render_log.through(prior, other_pair);
+        return g17p_uncovered_render_fence(slot, last_kick, through);
+    };
+    fill_fp(fp);
+    let (kick, stamp) = hal200_fragment_wait(other_live?, other_retired, 0, prior, fp)?;
+    g17p_uncovered_kick_fence(slot, last_kick, kick, stamp)
 }
 
 pub(crate) fn g17p_uncovered_compute_fence(

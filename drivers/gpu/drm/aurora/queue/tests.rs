@@ -121,11 +121,17 @@ mod render_overlap_tests {
         live[depth + 1] = at(1, 2, 9, f);
         live[depth + 2] = at(2, 3, 9, f);
         let wait = |p: usize, retired, prefix, f: &Footprint| {
-            hal200_fragment_wait(&live[p * depth..(p + 1) * depth], retired, prefix, f)
+            hal200_fragment_wait(&live[p * depth..(p + 1) * depth], retired, prefix, 0, f)
                 .map(|(kick, _)| kick)
         };
         assert_eq!(wait(0, 0, 0, &f), None);
         assert_eq!(wait(1, 0, 2, &f), Some((9, 2)));
+        // `max_ord` excludes younger live renders on `other_pair` during replay.
+        assert_eq!(
+            hal200_fragment_wait(&live[depth..], 0, 0, 2, &f),
+            Some(((9, 1), 1)),
+        );
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, 1, &f), None);
         f.ranges.ranges[0] = (300, 400);
         f.objects.spans[0].object = 17;
         assert_eq!(wait(0, 0, 0, &f), Some((7, 1)));
@@ -134,28 +140,299 @@ mod render_overlap_tests {
         assert_eq!(wait(1, 1, 2, &f), None);
         f.ranges.count = 0;
         assert_eq!(wait(1, 1, 0, &f), Some((9, 2)));
+        assert_eq!(hal200_fragment_wait(&live[depth..], 1, 0, 2, &f), None);
         assert_eq!(wait(0, 1, 0, &f), None);
         live[depth + 2] = at(2, 3, 9, f);
         f.ranges.count = 1;
-        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, &f), Some(((9, 2), 2)));
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, 0, &f), Some(((9, 2), 2)));
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, 2, &f), None);
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 2, 2, &f), Some(((9, 1), 1)));
         clear_live_render_pair(&mut live, 1, 2);
-        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, &f), None);
+        assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, 0, &f), None);
 
         // Reset clears old identities. Pair zero's replay publishes a new
         // stamp and kick before the next pair's TA resolves its waits.
         clear_live_render_pair(&mut live, 0, 2);
-        assert_eq!(hal200_fragment_wait(&live[..depth], 0, 1, &f), None);
+        assert_eq!(hal200_fragment_wait(&live[..depth], 0, 1, 0, &f), None);
         let new_stamp = depth as u64 + 1;
         live[1] = Some(LiveRender {
             stamp: new_stamp, seq: 4, ord: 1, fs_kick: (13, 900), footprint: f,
         });
         for prefix in [0, 1] {
             assert_eq!(
-                hal200_fragment_wait(&live[..depth], new_stamp - 1, prefix, &f),
+                hal200_fragment_wait(&live[..depth], new_stamp - 1, prefix, 0, &f),
                 Some(((13, 900), new_stamp)),
             );
         }
-        assert_eq!(hal200_fragment_wait(&live[..depth], new_stamp, 1, &f), None);
+        assert_eq!(hal200_fragment_wait(&live[..depth], new_stamp, 1, 0, &f), None);
+    }
+    #[test]
+    fn test_g17p_replay_cross_pair_bounds() {
+        let mut log = RenderLog::new().unwrap();
+        let mark = |seq, pair, kick, stamp| RenderMark { seq, pair, kick, stamp, initbm: false };
+        log.note(mark(2, 1, 200, 10));
+        log.note(mark(5, 1, 500, 14));
+        let last = Some((9, 500));
+
+        // Replayed rseq=1 has no prior renders even with a full-prefix sentinel.
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 1, u64::MAX, 1, 0, true),
+            None,
+        );
+        // Replayed rseq=4 with back >= rseq bounds to prior=3 (seq 2, stamp 10), not younger seq 5.
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 4, 10, 1, 0, true),
+            Some(((9, 200), Some(10))),
+        );
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 4, 10, 1, 10, true),
+            None,
+        );
+        // Fallback preserves `other_stamp` on normal submit and bounds by `rseq - 1` on replay.
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 6, 1, true, 0, false),
+            (last, Some(14)),
+        );
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 4, 1, true, 0, true),
+            (Some((9, 200)), Some(10)),
+        );
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 1, 1, true, 0, true),
+            (None, None),
+        );
+
+        // Once the render log overflows so `through()` returns `Through::Newest`, replay must not
+        // fall back to younger `last`, while a fresh submit keeps conservative wait + stamp.
+        for seq in 6..(RENDER_LOG as u64 + 10) {
+            log.note(mark(seq, 0, seq * 100, seq));
+        }
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 4, 10, 1, 0, true),
+            None,
+        );
+        assert_eq!(
+            g17p_cross_pair_prefix(&log, last, || Some(14), 4, 10, 1, 0, false),
+            Some(((9, 500), Some(14))),
+        );
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 4, 1, true, 0, true),
+            (None, None),
+        );
+        assert_eq!(
+            g17p_fallback_cross_wait(&log, last, || Some(14), 4, 1, true, 0, false),
+            (last, Some(14)),
+        );
+    }
+    #[test]
+    fn test_g17p_forgotten_live_cross_pair_waits() {
+        let mut log = RenderLog::new().unwrap();
+        let mark = |seq, pair, kick, stamp| RenderMark { seq, pair, kick, stamp, initbm: false };
+        let depth = render_depth(false, 2);
+        let mut live = KVVec::new();
+        assert!(live.resize(2 * depth, None, GFP_KERNEL).is_ok());
+
+        let mk_fp = |start, end, obj| {
+            let mut ranges = ring::Attachments {
+                ranges: [(0, 0); ring::MAX_ATTACHMENTS],
+                count: 1,
+            };
+            ranges.ranges[0] = (start, end);
+            let mut objects = crate::vm::ObjectSpans::empty();
+            objects.push(obj, 0, end - start);
+            Footprint { ranges, whole: true, objects }
+        };
+        let fp_a = mk_fp(0x1000, 0x2000, 17);
+        let fp_b = mk_fp(0x5000, 0x6000, 18);
+
+        // Pre-reset surviving render R1 on pair 1 was cleared from `live` by `forget_live()`
+        // (`live_forgotten = 10`) while `last_fs_kick[1]` survived at (9, 100).
+        log.note(mark(1, 1, 100, 10));
+        let last1 = Some((9, 100));
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last1, || Some(10), 2, 1, true, 0, 10, false, &fp_a,
+            ),
+            (last1, Some(10)),
+        );
+
+        // Even after a post-reset disjoint render R2 lands on pair 1 (repopulating `other_live`),
+        // an overlapping fresh render R3 MUST still take the conservative fallback while R1 is
+        // unretired (`other_retired < live_forgotten`).
+        log.note(mark(2, 1, 200, 11));
+        live[depth + (11 % depth)] = Some(LiveRender {
+            stamp: 11, seq: 2, ord: 2, fs_kick: (9, 200), footprint: fp_b,
+        });
+        let last2 = Some((9, 200));
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last2, || Some(11), 3, 1, true, 0, 10, false, &fp_a,
+            ),
+            (last2, Some(11)),
+        );
+
+        // Replaying an older render (rseq=2) while R1 (seq=1) is unretired and younger R3 (seq=3)
+        // landed on pair 1 bounds by `rseq - 1` (waits on R1, not younger R3).
+        log.note(mark(3, 1, 300, 12));
+        let last3 = Some((9, 300));
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last3, || Some(12), 2, 1, true, 0, 10, true, &fp_a,
+            ),
+            (Some((9, 100)), Some(10)),
+        );
+
+        // Once R1 retires (`other_retired == live_forgotten`), fine-grained footprint overlap
+        // resumes: disjoint fp_a has no wait against R2 (fp_b), while overlapping fp_b waits on R2.
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last2, || Some(11), 3, 1, true, 10, 10, false, &fp_a,
+            ),
+            (None, None),
+        );
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last2, || Some(11), 3, 1, true, 10, 10, false, &fp_b,
+            ),
+            (Some((9, 200)), Some(11)),
+        );
+
+        // Idle teardown resets `live_forgotten` to 0: a fresh sibling slot starting at retired=0
+        // does not hit conservative fallback against disjoint renders.
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last2, || Some(11), 3, 1, true, 0, 0, false, &fp_a,
+            ),
+            (None, None),
+        );
+
+        // RenderLog overflow (`Through::Newest`) while `other_retired < live_forgotten`:
+        // replay must not wait on younger work; fresh submit preserves conservative fallback.
+        for seq in 4..(RENDER_LOG as u64 + 10) {
+            log.note(mark(seq, 0, seq * 100, seq));
+        }
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last3, || Some(12), 2, 1, true, 0, 10, true, &fp_a,
+            ),
+            (None, None),
+        );
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last3, || Some(12), 2, 1, true, 0, 10, false, &fp_a,
+            ),
+            (last3, Some(12)),
+        );
+
+        // Edge cases: `other_pair == 0`, `last == None`, `rseq == 1`, `!other_busy`,
+        // omitted attachments after retirement, and watermark monotonicity / zero-reset.
+        let fp_empty = Footprint::empty();
+        live[11 % depth] = Some(LiveRender {
+            stamp: 11, seq: 2, ord: 2, fs_kick: (7, 200), footprint: fp_b,
+        });
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[..depth]), Some((7, 200)), || Some(11), 3, 0, true, 0, 10, false,
+                &fp_a,
+            ),
+            (Some((7, 200)), Some(11)),
+        );
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), None, || Some(12), 3, 1, true, 0, 10, false, &fp_a,
+            ),
+            (None, None),
+        );
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last2, || Some(11), 1, 1, true, 0, 10, false, &fp_a,
+            ),
+            (None, None),
+        );
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last2, || Some(11), 3, 1, false, 0, 10, false, &fp_a,
+            ),
+            (None, None),
+        );
+        assert_eq!(
+            g17p_cross_pair_overlap(
+                &log, Some(&live[depth..]), last2, || Some(11), 3, 1, true, 10, 10, false,
+                &fp_empty,
+            ),
+            (Some((9, 200)), Some(11)),
+        );
+        assert_eq!(forget_live_watermark(0, 10), 10);
+        assert_eq!(forget_live_watermark(10, 8), 10);
+        assert_eq!(forget_live_watermark(10, 15), 15);
+        assert_eq!(forget_live_watermark(15, 0), 0);
+    }
+    #[test]
+    fn test_g17p_warm_fast_check_sibling_drop() {
+        // Warm 2-pair G17P queue stays on the fast path when no sibling drop is pending.
+        assert!(prepare::render_sibling_fast_ready(
+            2, true, false, true, true, SiblingDrop::None, false, true, 1, || false,
+        ));
+        assert!(prepare::render_sibling_fast_ready(
+            2, false, false, true, true, SiblingDrop::None, false, false, 0, || false,
+        ));
+        // Pending idle or pressure drop MUST bail out of the warm fast check when not yet tried
+        // in this ioctl (both render and compute-only kicks, regardless of sibling/backoff state).
+        for renders in [false, true] {
+            for has_sib in [false, true] {
+                for drop_kind in [SiblingDrop::Idle, SiblingDrop::Pressure] {
+                    for backoff_ok in [false, true] {
+                        assert!(!prepare::render_sibling_fast_ready(
+                            2, renders, false, has_sib, true, drop_kind, false, backoff_ok, 1,
+                            || false,
+                        ));
+                    }
+                }
+            }
+        }
+        // Once a drop was already attempted in this ioctl (`drop_tried = true`) and pair 1 could
+        // not vacate yet, warm render and compute-only kicks stay on the fast path instead of
+        // re-attempting the drop twice or looping on the slow path.
+        for renders in [false, true] {
+            for drop_kind in [SiblingDrop::Idle, SiblingDrop::Pressure] {
+                assert!(prepare::render_sibling_fast_ready(
+                    2, renders, false, true, true, drop_kind, true, true, 1, || false,
+                ));
+            }
+        }
+        // Single-pair queues stay on the fast path.
+        assert!(prepare::render_sibling_fast_ready(
+            1, true, false, false, false, SiblingDrop::Pressure, false, true, 1, || true,
+        ));
+        // Missing sibling: G17P builds only when claimed and out of backoff; M5 also checks burst.
+        assert!(prepare::render_sibling_fast_ready(
+            2, true, false, false, false, SiblingDrop::None, false, true, 2, || true,
+        ));
+        assert!(!prepare::render_sibling_fast_ready(
+            2, true, false, false, true, SiblingDrop::None, false, true, 0, || false,
+        ));
+        assert!(prepare::render_sibling_fast_ready(
+            2, true, false, false, true, SiblingDrop::None, false, false, 0, || false,
+        ));
+        assert!(!prepare::render_sibling_fast_ready(
+            2, true, true, false, false, SiblingDrop::None, false, true, 2, || true,
+        ));
+        // Compute-only kick never tries to build a missing render sibling.
+        assert!(prepare::render_sibling_fast_ready(
+            2, false, false, false, true, SiblingDrop::None, false, true, 2, || true,
+        ));
+        // Atomic drop backoff resolution: Pressure never increments idle-drop streak.
+        let (p_bo, p_streak) =
+            reclaim::resolve_sibling_drop_backoff(None, SiblingDrop::Pressure, 2, 0);
+        assert_eq!((p_bo, p_streak), (RENDER_SIBLING_BACKOFF_NS, 2));
+        let (e_bo, e_streak) = reclaim::resolve_sibling_drop_backoff(
+            Some(RENDER_SIBLING_BACKOFF_NS), SiblingDrop::Idle, 2, 0,
+        );
+        assert_eq!((e_bo, e_streak), (RENDER_SIBLING_BACKOFF_NS, 2));
+        let (i_bo, i_streak) =
+            reclaim::resolve_sibling_drop_backoff(None, SiblingDrop::Idle, 1, 0);
+        assert_eq!(i_streak, 2);
+        assert_eq!(i_bo, g17p_sibling_drop_backoff(1));
     }
     #[test]
     fn test_upper_half_render_hazard() {

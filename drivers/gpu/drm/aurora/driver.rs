@@ -715,6 +715,19 @@ impl platform::Driver for AuroraPlatformDriver {
                         },
                     )?;
                 }
+                if spec.m5.is_none() {
+                    let pairs =
+                        spec.queue_render_pairs(topo.num_clusters_total, topo.num_cores_total);
+                    if pairs > 1 {
+                        dev_info!(
+                            dev,
+                            "Aurora GPU: {} render pairs per queue ({} clusters, {} cores)\n",
+                            pairs,
+                            topo.num_clusters_total,
+                            topo.num_cores_total,
+                        );
+                    }
+                }
                 if let Some(board) = spec.m5 {
                     chip::select_m5_board(spec);
                     dev_info!(

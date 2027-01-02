@@ -165,6 +165,24 @@ fn retained_index(engine: usize, stamp: u64) -> usize {
     stamp as usize % depth
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SiblingDrop {
+    #[default]
+    None,
+    Idle,
+    Pressure,
+}
+
+pub(super) const fn forget_live_watermark(cur: u64, through: u64) -> u64 {
+    if through == 0 {
+        0
+    } else if cur > through {
+        cur
+    } else {
+        through
+    }
+}
+
 struct QueueInner {
     cons_bytes: u32,
     own_compute: OwnCompute,
@@ -179,6 +197,23 @@ struct QueueInner {
     sksm_render: Option<KBox<SksmRenderGraph>>,
     render_sibling: Option<RenderSibling>,
     render_sibling_claimed: bool,
+    /// When this queue last placed a render on its second render pair (or built it).
+    render_sibling_used_ns: u64,
+    /// Give the second render pair back at the next kick (idle timeout or pool pressure).
+    render_sibling_drop: SiblingDrop,
+    /// Renders placed on the current second render pair since it was built.
+    render_sibling_renders: u32,
+    /// Idle give-backs in a row of second pairs that took few renders
+    /// ([`g17p_sibling_drop_backoff`]).
+    render_sibling_drop_streak: u8,
+    /// Pending sibling drop/backoff originated from G17P TVB pressure (`prepare_tvb_unlocked`
+    /// or `presize_new_render_sibling`), selecting exponential TVB pressure backoff.
+    render_sibling_tvb_pressure: bool,
+    /// Consecutive G17P sibling TVB pressure drops/refusals without reaching 64 renders.
+    render_sibling_tvb_pressure_streak: u8,
+    /// When this queue last saw independent (`join.is_none()`) G17P sibling demand or ran on
+    /// Pair 1, so single-pair serialized streams keep full arena headroom (`min_heaps = 1`).
+    render_indep_demand_ns: u64,
     render_order: [u64; RENDER_PAIRS_MAX],
     render_seq: u64,
     ring_renders: u64,
@@ -201,6 +236,9 @@ struct QueueInner {
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     render_live: Option<KVVec<Option<LiveRender>>>,
+    /// Per-pair stamp through which `render_live` footprints were cleared across a reset while
+    /// renders may still be in flight; reset to 0 on idle teardown.
+    render_live_forgotten: [u64; RENDER_PAIRS_MAX],
     render_scratch_fp: Option<KBox<Footprint>>,
     render_scratch_fp_valid: bool,
     render_live_seq: u64,
@@ -254,6 +292,13 @@ pub(crate) fn prune_mesh_ticket_slot(
 
 impl QueueInner {
     fn kept_any(&self) -> bool { self.backlog.iter().any(|b| !b.is_empty()) }
+    fn has_kept_sibling_render(&self) -> bool {
+        self.backlog[LANE_RENDER].iter().any(|d| {
+            d.replay
+                .get(d.next..)
+                .is_some_and(|rest| rest.iter().any(|r| r.sibling.is_some()))
+        })
+    }
     fn prune_mesh_tickets(&mut self) {
         for lane in 0..LANES {
             let head_end = self.backlog[lane]
@@ -351,8 +396,23 @@ impl QueueInner {
         self.comp_visibility[ch] = ComputeVisibility::default();
         self.comp_log.clear_channel(ch);
     }
-    fn forget_live(&mut self, pair: usize, pairs: usize) {
+    fn forget_live(&mut self, pair: usize, pairs: usize, through: u64) {
         if let Some(live) = self.render_live.as_mut() { clear_live_render_pair(live, pair, pairs); }
+        if let Some(slot) = self.render_live_forgotten.get_mut(pair) {
+            *slot = forget_live_watermark(*slot, through);
+        }
+    }
+    /// Forget the second render pair's kicks; returns whether a built one never took a render.
+    fn forget_sibling(&mut self, pairs: usize) -> bool {
+        let unused = self.render_sibling.is_some() && self.render_sibling_renders == 0;
+        self.render_sibling_renders = 0;
+        self.last_fs_kick[1] = None;
+        self.render_order[1] = 0;
+        self.forget_live(1, pairs, 0);
+        self.render_log.clear_pair(1);
+        self.render_sibling_drop = SiblingDrop::None;
+        self.render_sibling_tvb_pressure = false;
+        unused
     }
     fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
         match pair {
@@ -604,7 +664,7 @@ pub(crate) fn render_scs_pages(
         crate::rt::classic::required_render_seeds(cores, clusters, &pages)?;
         return Ok(pages);
     }
-    let pairs = u8::try_from(spec.queue_render_pairs(clusters, cores)).map_err(|_| EINVAL)?;
+    let pairs = g17p_pool_pairs(spec)?;
     let blocks = crate::rt::g17p_render_blocks(cores, clusters, pages, pairs)?;
     g17p_pool_fits(blocks)?;
     Ok(pages)
@@ -744,7 +804,7 @@ impl Queue {
         let (render_live, render_scratch_fp) = if spec.is_m5_family() || render_pairs > 1 {
             let mut live = KVVec::new();
             live.resize(
-                render_pairs * render_depth(spec.is_m5_family(), render_pairs),
+                render_pairs * sksm_render_window_depth(spec.is_m5_family(), render_pairs, 1),
                 None, GFP_KERNEL,
             )?;
             (Some(live), Some(Footprint::new_scratch()?))
@@ -795,6 +855,9 @@ impl Queue {
             None => (qid, new_slot()?),
         };
         let render_stamp_slot = new_slot()?;
+        if !spec.is_m5_family() && render_pairs > 1 {
+            render_stamp_slot.set_render_hysteresis(true);
+        }
         let failed = stamp_slot.ended_fence(EIO)?;
         let q = Arc::pin_init(
             pin_init!(Self {
@@ -850,7 +913,12 @@ impl Queue {
                     comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
                     comp_seq: 0, sksm_render: None, render_sibling: None, sibling_backoff_until: 0,
                     render_sibling_backoff_until: 0,
-                    render_sibling_claimed: false, render_order: [0; RENDER_PAIRS_MAX],
+                    render_sibling_claimed: false,
+                    render_sibling_used_ns: 0, render_sibling_drop: SiblingDrop::None,
+                    render_sibling_renders: 0, render_sibling_drop_streak: 0,
+                    render_sibling_tvb_pressure: false, render_sibling_tvb_pressure_streak: 0,
+                    render_indep_demand_ns: 0,
+                    render_order: [0; RENDER_PAIRS_MAX],
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: None,
                     sksm_render_claim: None, last_use_ns: [0; 2], last_was_compute: true,
@@ -858,6 +926,7 @@ impl Queue {
                     tier3_comp_ts_fence: None, tier3_render_ts_fence: None,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX], render_live,
+                    render_live_forgotten: [0; RENDER_PAIRS_MAX],
                     render_scratch_fp, render_scratch_fp_valid: false, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,

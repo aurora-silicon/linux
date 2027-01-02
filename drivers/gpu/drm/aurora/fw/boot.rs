@@ -232,6 +232,8 @@ impl Firmware {
         } else { 0 };
         let sksm_qos = new_sksm_qos()?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let g17p_tvb_budget =
+            Arc::new(crate::target::tvb::G17pTvbBudget::new(), GFP_KERNEL)?;
         let (max_non_top_cap, top_cap) = shim::cpu_capacity_bounds();
         let wait_util_min = top_cpu_util_min(max_non_top_cap, top_cap);
         let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
@@ -514,8 +516,8 @@ impl Firmware {
                 quarantined_sksm_render <- new_mutex!(quarantined_sksm_render_init),
                 sksm_quarantine_waiting: QuarantineWaiting::new(),
                 held_kills <- new_mutex!(KVec::new()),
-                kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
-                first_graph_waits: AtomicU32::new(0),
+                kill_beside_at: AtomicU64::new(0), g17p_pool_pressure_ns: AtomicU64::new(0),
+                sksm_queues: AtomicU32::new(0), first_graph_waits: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 sksm_park_owners <- new_mutex!(KVec::new()),
                 sksm_park_turn <- new_mutex!(()),
@@ -523,6 +525,7 @@ impl Firmware {
                     target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
                     target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
                 )),
+                g17p_tvb_budget,
                 sksm_pool_arenas <- new_mutex!([
                     VaArena::new(pool_windows[0].start, pool_windows[0].end),
                     VaArena::new(pool_windows[1].start, pool_windows[1].end),

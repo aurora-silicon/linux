@@ -415,8 +415,41 @@ impl VaArena {
         self.try_alloc(bytes, align)?.ok_or(ENOMEM)
     }
 
+    /// Unused slots in the internal range vector before another allocation is needed.
+    #[inline]
+    pub(crate) fn spare_capacity(&self) -> usize {
+        self.used.capacity().saturating_sub(self.used.len())
+    }
+
+    /// Replace the internal range vector with a larger pre-allocated buffer (allocated outside
+    /// any arena lock) so subsequent inserts do not reclaim under the arena mutex.
+    pub(crate) fn grow_used_storage(&mut self, mut buf: KVec<(u64, u64)>) {
+        if buf.capacity() > self.used.capacity() {
+            for &item in self.used.iter() {
+                if buf.push_within_capacity(item).is_err() {
+                    return;
+                }
+            }
+            self.used = buf;
+        }
+    }
+
+    /// Like [`Self::alloc`], but never allocates memory (requires `self.spare_capacity() > 0`).
+    pub(crate) fn alloc_within_capacity(&mut self, bytes: u64, align: u64) -> Result<u64> {
+        self.try_alloc_inner(bytes, align, false)?.ok_or(ENOMEM)
+    }
+
     /// As `alloc`, `None` when no free range is large enough.
     pub(crate) fn try_alloc(&mut self, bytes: u64, align: u64) -> Result<Option<u64>> {
+        self.try_alloc_inner(bytes, align, true)
+    }
+
+    fn try_alloc_inner(
+        &mut self,
+        bytes: u64,
+        align: u64,
+        allow_grow: bool,
+    ) -> Result<Option<u64>> {
         if bytes == 0
             || bytes % PAGE_SIZE as u64 != 0
             || !align.is_power_of_two()
@@ -436,7 +469,9 @@ impl VaArena {
         if idx == self.used.len() && (at > self.end || self.end - at < bytes) {
             return Ok(None);
         }
-        self.used.reserve(1, GFP_KERNEL)?;
+        if allow_grow {
+            self.used.reserve(1, GFP_KERNEL)?;
+        }
         self.used
             .insert_within_capacity(idx, (at, at + bytes))
             .map_err(|_| ENOMEM)?;
@@ -495,6 +530,38 @@ impl VaArena {
         if let Some(i) = self.used.iter().position(|&(s, _)| s == start) {
             let _ = self.used.remove(i);
         }
+    }
+
+    /// Bytes not allocated.
+    pub(crate) fn free_bytes(&self) -> u64 {
+        self.bytes().saturating_sub(self.used_bytes())
+    }
+
+    /// Bytes placeable by chunked allocations of up to `chunk` bytes aligned to `align`
+    /// (`tvb_chunks`): every gap contributes its whole `chunk`-sized slices plus the single
+    /// largest sub-chunk remainder across gaps for a tail chunk.
+    pub(crate) fn chunk_free_bytes(&self, chunk: u64, align: u64) -> u64 {
+        if chunk == 0 || !align.is_power_of_two() || align < PAGE_SIZE as u64 {
+            return 0;
+        }
+        let mut at = self.start;
+        let mut whole = 0u64;
+        let mut max_rem = 0u64;
+        let mut visit = |s: u64, e: u64| {
+            let a = align_up(s, align);
+            if e > a {
+                let avail = e - a;
+                let rem = avail % chunk;
+                whole = whole.saturating_add(avail - rem);
+                max_rem = max_rem.max(rem);
+            }
+        };
+        for &(s, e) in self.used.iter() {
+            visit(at, s);
+            at = e;
+        }
+        visit(at, self.end);
+        whole.saturating_add(max_rem)
     }
 
     /// Bytes of the largest free range.
@@ -1460,15 +1527,92 @@ pub(crate) mod tvb {
     use crate::queue::SksmRenderLayout;
     use crate::shim;
     use crate::vm::Vm;
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use kernel::alloc::kvec::PushError;
     use kernel::prelude::*;
     use kernel::sync::{Arc, Mutex};
+
+    /// Device-wide accounting for G17P TVB growth in `sksm_target_arena`: tracks both total grown
+    /// TVB blocks and the number of render graphs currently holding grown blocks (`counted > 0`),
+    /// so ungrown base-sized desktop/compositor graphs do not dilute the fair share of heavy heaps.
+    #[derive(Default)]
+    pub(crate) struct G17pTvbBudget {
+        grown_blocks: AtomicUsize,
+        grown_heaps: AtomicUsize,
+    }
+
+    impl G17pTvbBudget {
+        pub(crate) const fn new() -> Self {
+            Self {
+                grown_blocks: AtomicUsize::new(0),
+                grown_heaps: AtomicUsize::new(0),
+            }
+        }
+
+        pub(crate) fn snapshot(&self) -> (usize, usize) {
+            (
+                self.grown_blocks.load(Ordering::Relaxed),
+                self.grown_heaps.load(Ordering::Relaxed),
+            )
+        }
+    }
 
     /// The graph owns all committed extensions, including host promotions, until unbind.
     #[derive(Default)]
     pub(crate) struct Growth {
         pub(crate) exts: KVec<GrownObj>,
         pub(crate) grown: usize,
+        /// Device-wide G17P TVB grown-block and grown-heap counters (`None` on M5 and unit tests).
+        budget: Option<Arc<G17pTvbBudget>>,
+        /// Blocks currently accounted for in `budget`; cleared idempotently on shrink, reclaim,
+        /// unbind, quarantine, and `Drop` so no exit path can leak or underflow.
+        counted: usize,
+    }
+
+    impl Growth {
+        pub(crate) fn new(budget: Option<Arc<G17pTvbBudget>>) -> Self {
+            Self {
+                exts: KVec::new(),
+                grown: 0,
+                budget,
+                counted: 0,
+            }
+        }
+
+        pub(crate) fn add_grown(&mut self, n: usize) {
+            self.grown = self.grown.saturating_add(n);
+            if n != 0 {
+                if let Some(ref budget) = self.budget {
+                    let was_zero = self.counted == 0;
+                    self.counted = self.counted.saturating_add(n);
+                    budget.grown_blocks.fetch_add(n, Ordering::Relaxed);
+                    if was_zero {
+                        budget.grown_heaps.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn release_counted(&mut self) {
+            let n = core::mem::take(&mut self.counted);
+            if n != 0 {
+                if let Some(ref budget) = self.budget {
+                    budget.grown_blocks.fetch_sub(n, Ordering::Relaxed);
+                    budget.grown_heaps.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        pub(crate) fn take_grown(&mut self) -> (usize, KVec<GrownObj>) {
+            self.release_counted();
+            (core::mem::take(&mut self.grown), core::mem::take(&mut self.exts))
+        }
+    }
+
+    impl Drop for Growth {
+        fn drop(&mut self) {
+            self.release_counted();
+        }
     }
 
     /// Taken under the event queue lock. No pointer into a queue or a movable graph.
@@ -1896,7 +2040,7 @@ pub(crate) mod tvb {
             if !plan.commit(pb, &mut self.ext, &mut growth.exts) {
                 return false;
             }
-            growth.grown += self.n;
+            growth.add_grown(self.n);
             true
         }
     }
@@ -1946,6 +2090,42 @@ pub(crate) mod tvb {
             assert_eq!(commit_action(58, 48), CommitAction::AlreadyGrew);
             assert_eq!(commit_action(48, 48), CommitAction::Install);
             assert_eq!(commit_action(40, 48), CommitAction::Stale);
+        }
+
+        #[test]
+        fn test_tvb_growth_accounting_leak_free() {
+            let budget = Arc::new(G17pTvbBudget::new(), GFP_KERNEL).unwrap();
+            {
+                let mut g = Growth::new(Some(budget.clone()));
+                let mut g2 = Growth::new(Some(budget.clone()));
+                // Ungrown graphs contribute 0 blocks and 0 grown heaps.
+                assert_eq!(budget.snapshot(), (0, 0));
+                g.add_grown(64);
+                g.add_grown(32);
+                assert_eq!(g.grown, 96);
+                assert_eq!(budget.snapshot(), (96, 1));
+                g2.add_grown(50);
+                assert_eq!(budget.snapshot(), (146, 2));
+                // Idempotent release_counted (e.g. shrink or quarantine before Drop).
+                g.release_counted();
+                assert_eq!(budget.snapshot(), (50, 1));
+                g.release_counted();
+                assert_eq!(budget.snapshot(), (50, 1));
+                // Pooled graph reuse after take_grown keeps budget wired.
+                let (was, exts) = g.take_grown();
+                assert_eq!(was, 96);
+                assert!(exts.is_empty());
+                assert_eq!(g.grown, 0);
+                g.add_grown(128);
+                assert_eq!(budget.snapshot(), (178, 2));
+                let (was2, _) = g.take_grown();
+                assert_eq!(was2, 128);
+                assert_eq!(budget.snapshot(), (50, 1));
+                // Active grown blocks still tracked on Drop without prior release.
+                g.add_grown(40);
+                assert_eq!(budget.snapshot(), (90, 2));
+            }
+            assert_eq!(budget.snapshot(), (0, 0));
         }
     }
 }

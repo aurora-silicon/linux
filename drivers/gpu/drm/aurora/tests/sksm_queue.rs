@@ -1103,6 +1103,19 @@ mod suite {
             eqs!(got => want);
         }
         eqs!(queue::render_cluster_affinity(1, 0) => 0);
+
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        for (b, want) in [(&chip::M5_J714, [0, 1, 0, 1]), (&chip::M5_J716C, [0, 1, 2, 3])] {
+            let got: [u32; 4] =
+                core::array::from_fn(|i| queue::sksm_render_cluster_affinity(m5, i, b.clusters));
+            eqs!(got => want);
+        }
+        for (id, clusters) in [(0x6041, 4), (0x6040, 2), (0x8132, 1)] {
+            let spec = ok!(chip::lookup_by_id(id));
+            let got: [u32; 4] =
+                core::array::from_fn(|i| queue::sksm_render_cluster_affinity(spec, i, clusters));
+            eqs!(got => [0, 0, 0, 0]);
+        }
     }
 
     /// A queue on a shared pipe reports only its own compute as pending: a fence of the other
@@ -1683,9 +1696,77 @@ mod suite {
             empty.used_bytes() => 0,
             empty.count() => 0,
             empty.largest_free() => 0,
+            empty.chunk_free_bytes(10 * mib, 0x8000) => 0,
             empty.try_alloc(pg, pg) => Ok(None),
             empty.try_alloc_top(pg, pg) => Ok(None),
         );
+    }
+
+    #[test]
+    fn test_va_arena_chunk_free_bytes_fragmentation() {
+        use target::VaArena;
+        let pg = chip::PAGE_SIZE as u64;
+        let align = 0x8000u64;
+        let chunk = 10 * (1u64 << 20); // 64 blocks * 160 KiB = 10 MiB
+        let mib = 1u64 << 20;
+        let base = 0x70_0000_0000u64;
+
+        // Contiguous 992 MiB arena: chunk_free_bytes equals exact arena bytes, zero rounding loss.
+        let a = VaArena::new(base, base + 992 * mib);
+        eqs!(
+            a.chunk_free_bytes(chunk, align) => 992 * mib,
+            a.chunk_free_bytes(0, align) => 0,
+            a.chunk_free_bytes(chunk, pg / 2) => 0,
+            a.chunk_free_bytes(chunk, 3 * pg) => 0,
+        );
+
+        // Mid-arena fragmentation: two 300 MiB gaps (total 600 MiB, largest_free = 300 MiB)
+        // separated by pinned objects -> chunk_free_bytes sees the full 600 MiB of 10 MiB chunks!
+        let mut frag = VaArena::new(base, base + 640 * mib);
+        let p0 = ok!(ok!(frag.try_alloc(300 * mib, align)));
+        let _pin = ok!(ok!(frag.try_alloc(40 * mib, align)));
+        frag.free(p0);
+        eqs!(
+            frag.free_bytes() => 600 * mib,
+            frag.largest_free() => 300 * mib,
+            frag.chunk_free_bytes(chunk, align) => 600 * mib,
+        );
+
+        // Swiss-cheese fragmentation: ten 5 MiB gaps (total 50 MiB free, each < 10 MiB chunk)
+        // -> zero full 10 MiB chunks and at most one 5 MiB tail chunk!
+        let mut swiss = VaArena::new(base, base + 100 * mib);
+        let mut holes = [0u64; 10];
+        for h in holes.iter_mut() {
+            *h = ok!(ok!(swiss.try_alloc(5 * mib, align)));
+            let _keep = ok!(ok!(swiss.try_alloc(5 * mib, align)));
+        }
+        for h in holes {
+            swiss.free(h);
+        }
+        eqs!(
+            swiss.free_bytes() => 50 * mib,
+            swiss.largest_free() => 5 * mib,
+            swiss.chunk_free_bytes(chunk, align) => 5 * mib,
+        );
+
+        // Alignment rounding: gap starting at non-32 KiB boundary loses the unaligned prefix.
+        let mut unaligned = VaArena::new(base, base + 20 * mib);
+        let _odd = ok!(ok!(unaligned.try_alloc(pg, pg)));
+        eqs!(
+            unaligned.free_bytes() => 20 * mib - pg,
+            unaligned.chunk_free_bytes(chunk, align) => 20 * mib - align,
+        );
+
+        // Pre-grown non-allocating `alloc_within_capacity` path (`alloc_target_va` lock-free grow).
+        let mut cap = VaArena::new(base, base + 10 * mib);
+        eqs!(cap.spare_capacity() => 0);
+        checks!(cap.alloc_within_capacity(pg, pg).is_err());
+        let buf = ok!(KVec::with_capacity(4, GFP_KERNEL));
+        cap.grow_used_storage(buf);
+        eqs!(cap.spare_capacity() => 4);
+        let a0 = ok!(cap.alloc_within_capacity(pg, pg));
+        let a1 = ok!(cap.alloc_within_capacity(pg, pg));
+        eqs!(a0 => base, a1 => base + pg, cap.count() => 2, cap.spare_capacity() => 2);
     }
 
     #[test]

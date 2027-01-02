@@ -1229,8 +1229,8 @@ mod suite {
     #[test] fn test_g17p_recovery_cancelled_producer_waits() {
         use kernel::dma_fence::RawDmaFence;
         use queue::{
-            g17p_uncovered_compute_fence, g17p_uncovered_render_fence, next_wait_gated,
-            CompThrough, ComputeMark, RenderMark, Through,
+            g17p_uncovered_compute_fence, g17p_uncovered_kick_fence, g17p_uncovered_render_fence,
+            next_wait_gated, CompThrough, ComputeMark, RenderMark, Through,
         };
         let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
         let rend = worker_slot!(29, worker);
@@ -1257,6 +1257,11 @@ mod suite {
                 => Some(f_r2.raw()),
             g17p_uncovered_render_fence(&rend, last_fs, Through::Newest).map(|f| f.raw())
                 => Some(f_r2.raw()),
+            g17p_uncovered_kick_fence(&rend, last_fs, (29, k1), s_r1).map(|f| f.raw()) => None,
+            g17p_uncovered_kick_fence(&rend, last_fs, (29, k2), s_r2).map(|f| f.raw())
+                => Some(f_r2.raw()),
+            g17p_uncovered_kick_fence(&rend, last_fs, (99, k1), s_r1).map(|f| f.raw())
+                => Some(f_r1.raw()),
             rend.latest_recovery_cancelled_fence().map(|f| f.raw()) => Some(f_r2.raw())
         );
 
@@ -1268,7 +1273,9 @@ mod suite {
             g17p_uncovered_render_fence(&rend, last_fs_none, Through::At(m1)).map(|f| f.raw())
                 => Some(f_r1.raw()),
             g17p_uncovered_render_fence(&rend, last_fs_none, Through::Nothing).map(|f| f.raw())
-                => None
+                => None,
+            g17p_uncovered_kick_fence(&rend, last_fs_none, (29, k1), s_r1).map(|f| f.raw())
+                => Some(f_r1.raw())
         );
 
         /* (3) Cancelled compute slot: surviving_kick() is None; render targeting C1 gets host wait. */
@@ -1307,6 +1314,10 @@ mod suite {
             g17p_uncovered_render_fence(&rend_mix, last_rm, Through::At(rm1)).map(|f| f.raw())
                 => Some(f_rm1.raw()),
             g17p_uncovered_render_fence(&rend_mix, last_rm, Through::At(rm2)).map(|f| f.raw())
+                => Some(f_rm2.raw()),
+            g17p_uncovered_kick_fence(&rend_mix, last_rm, (31, k1), s_rm1).map(|f| f.raw())
+                => Some(f_rm1.raw()),
+            g17p_uncovered_kick_fence(&rend_mix, last_rm, (31, k2), s_rm2).map(|f| f.raw())
                 => Some(f_rm2.raw())
         );
 
@@ -1419,6 +1430,166 @@ mod suite {
             !rend_mix.has_recovery_cancelled(), !comp_mix.has_recovery_cancelled(),
             !rend_mix2.has_recovery_cancelled());
 
+        drop(worker);
+    }
+
+    #[test] fn test_g17p_post_reset_forgotten_overlap_fence() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{
+            g17p_uncovered_overlap_wait, render_depth, Footprint, LiveRender, RenderLog,
+            RenderMark,
+        };
+        let worker = ok!(shim::Backlog::new(sksm_noop_cb, core::ptr::null_mut()));
+        let slot = worker_slot!(33, worker);
+        let unrun = [0u64; 2];
+        let depth = render_depth(false, 2);
+        let mut live = KVVec::new();
+        ok!(live.resize(depth, None, GFP_KERNEL));
+        let mut log = ok!(RenderLog::new());
+
+        let mk_fp = |start, end, obj| {
+            let mut ranges = ring::Attachments {
+                ranges: [(0, 0); ring::MAX_ATTACHMENTS],
+                count: 1,
+            };
+            ranges.ranges[0] = (start, end);
+            let mut objects = vm::ObjectSpans::empty();
+            objects.push(obj, 0, end - start);
+            Footprint::with_objects(ranges, objects)
+        };
+        let fp_a = mk_fp(0x1000, 0x2000, 21);
+        let fp_b = mk_fp(0x5000, 0x6000, 22);
+
+        // Pre-reset surviving render R1 (attachment A) on pair 0 was cleared from `live` across
+        // reset (`live_forgotten = s1`) with no recovery cancellation and `last_kick = None`.
+        let (k1, k2) = (0x200_0000_0100u64, 0x200_0000_0200u64);
+        let (_f1, s1) = ok!(g17p_push_r(&slot, &unrun));
+        slot.set_kick(s1, k1);
+        log.note(RenderMark { seq: 1, kick: k1, stamp: s1, pair: 0, initbm: false });
+        let live_forgotten = slot.current_stamp();
+        eqs!(live_forgotten => s1);
+
+        // Post-reset disjoint render R2 (attachment B) lands on pair 0 while R1 is still
+        // unretired, making `has_live == true` even though R1's footprint is missing.
+        let (f2, s2) = ok!(g17p_push_r(&slot, &unrun));
+        slot.set_kick(s2, k2);
+        log.note(RenderMark { seq: 2, kick: k2, stamp: s2, pair: 0, initbm: false });
+        live[(s2 as usize) % depth] = Some(LiveRender {
+            stamp: s2, seq: 2, ord: 2, fs_kick: (33, k2), footprint: fp_b,
+        });
+
+        // Fresh render R3 (rseq=3, attachment A overlapping forgotten R1, disjoint from R2)
+        // must fall back to `render_log.through(2, 0)` and return `f2` without filling fp.
+        let mut scratch = fp_a;
+        let mut filled = false;
+        let dep = g17p_uncovered_overlap_wait(
+            &log, Some(&live), &slot, None, 3, 0, live_forgotten, Some(&mut scratch), |_| {
+                filled = true;
+            },
+        );
+        eqs!(dep.map(|f| f.raw()) => Some(f2.raw()));
+        checks!(!filled);
+
+        // When `last_kick` only covers R1 (`k1 < k2`), R2 is still uncovered so `f2` is returned.
+        let partial_kick = g17p_uncovered_overlap_wait(
+            &log, Some(&live), &slot, Some((33, k1)), 3, 0, live_forgotten, Some(&mut scratch),
+            |_| {},
+        );
+        eqs!(partial_kick.map(|f| f.raw()) => Some(f2.raw()));
+
+        // When `last_kick` covers R2 and nothing is recovery-cancelled, no host fence is needed.
+        let covered = g17p_uncovered_overlap_wait(
+            &log, Some(&live), &slot, Some((33, k2)), 3, 0, live_forgotten, Some(&mut scratch),
+            |_| {},
+        );
+        eqs!(covered.map(|f| f.raw()) => None);
+
+        // `rseq == 1` (`prior == 0`) has no prior renders to wait on.
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live), &slot, None, 1, 0, live_forgotten, Some(&mut scratch), |_| {},
+            )
+            .map(|f| f.raw())
+                => None
+        );
+
+        // Once R1 retires (`retired == live_forgotten`), fine-grained footprint check resumes:
+        // disjoint fp_a returns None while overlapping fp_b (or `fp = None`) returns Some(f2).
+        eqs!(slot.retire_hardirq(s1, 1) => 1);
+        let mut filled_disjoint = false;
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live), &slot, None, 3, 0, live_forgotten, Some(&mut scratch), |_| {
+                    filled_disjoint = true;
+                },
+            )
+            .map(|f| f.raw())
+                => None
+        );
+        checks!(filled_disjoint);
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live), &slot, None, 3, 0, live_forgotten, None, |_| {},
+            )
+            .map(|f| f.raw())
+                => Some(f2.raw())
+        );
+
+        let mut scratch_b = fp_b;
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live), &slot, None, 3, 0, live_forgotten, Some(&mut scratch_b), |_| {},
+            )
+            .map(|f| f.raw())
+                => Some(f2.raw())
+        );
+
+        // Mixed recovery-cancelled R3 + post-reset live R4 on pair 1: even when `last_kick` covers
+        // R4, `has_recovery_cancelled()` forces fallback to a host wait on `f4`.
+        let slot1 = worker_slot!(34, worker);
+        let mut live1 = KVVec::new();
+        ok!(live1.resize(depth, None, GFP_KERNEL));
+        let (k3, k4) = (0x200_0000_0300u64, 0x200_0000_0400u64);
+        let (_f3, s3) = ok!(g17p_push_r(&slot1, &unrun));
+        slot1.set_kick(s3, k3);
+        eqs!(slot1.mark_g17p_restart(false) => (0, 1));
+        checks!(slot1.note_recovery_cancelled(s3 as u32));
+        checks!(slot1.has_recovery_cancelled());
+        log.note(RenderMark { seq: 4, kick: k3, stamp: s3, pair: 1, initbm: false });
+        let (f4, s4) = ok!(g17p_push_r(&slot1, &unrun));
+        slot1.set_kick(s4, k4);
+        log.note(RenderMark { seq: 5, kick: k4, stamp: s4, pair: 1, initbm: false });
+        live1[(s4 as usize) % depth] = Some(LiveRender {
+            stamp: s4, seq: 5, ord: 5, fs_kick: (34, k4), footprint: fp_b,
+        });
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &log, Some(&live1), &slot1, Some((34, k4)), 6, 1, s3, Some(&mut scratch), |_| {},
+            )
+            .map(|f| f.raw())
+                => Some(f4.raw())
+        );
+
+        // RenderLog overflow (`Through::Newest`) with `other_retired < live_forgotten` and
+        // `last_kick = None` falls back to `latest_pending()` (`f2`).
+        let mut overflow_log = ok!(RenderLog::new());
+        for seq in 1..=(queue::RENDER_LOG as u64 + 4) {
+            overflow_log.note(RenderMark {
+                seq, kick: seq * 10, stamp: seq, pair: 1, initbm: false,
+            });
+        }
+        eqs!(
+            g17p_uncovered_overlap_wait(
+                &overflow_log, Some(&live), &slot, None, 3, 0, s2, Some(&mut scratch), |_| {},
+            )
+            .map(|f| f.raw())
+                => Some(f2.raw())
+        );
+
+        slot1.abort_all(ECANCELED);
+        slot1.set_replay_worker(core::ptr::null_mut());
+        slot.abort_all(ECANCELED);
+        slot.set_replay_worker(core::ptr::null_mut());
         drop(worker);
     }
 
@@ -1658,12 +1829,97 @@ mod suite {
     }
 
     #[test]
+    fn test_g17p_sibling_claim_demand() {
+        use queue::{g17p_sibling_demand as dm, g17p_sibling_drop_backoff as bo,
+            g17p_sibling_drop_streak as st, render_depth, render_pair_for,
+            sksm_render_window_depth as wdepth};
+        let d1 = render_depth(false, 1);
+        let d2 = render_depth(false, 2);
+        eqs!(
+            d1 => 36, d2 => 32,
+            // G17P widens single-pair depth to 36 while held == 1 and narrows to 32 with sibling;
+            // M5 dual-pair keeps depth 32 regardless of held so render_live stays sized at 64.
+            wdepth(false, 1, 1) => 36,
+            wdepth(false, 2, 1) => 36,
+            wdepth(false, 2, 2) => 32,
+            wdepth(true, 1, 1) => 64,
+            wdepth(true, 2, 1) => 32,
+            wdepth(true, 2, 2) => 32,
+        );
+        // Serialized streams (`join.is_some()`) NEVER claim a G17P sibling, even at single-pair
+        // depth 36 or dual-pair depth 32 and even during a burst.
+        for in_flight in [0usize, 1, 2, 3, d2, d1] {
+            checks!(
+                !dm((in_flight, 5, true), d1, Some(0), || false),
+                !dm((in_flight, 5, true), d1, Some(0), || true),
+                !dm((in_flight, 5, true), d2, Some(0), || false),
+                !dm((in_flight, 5, true), d2, Some(1), || true),
+            );
+        }
+        // Contrasting workload — genuinely independent (`join.is_none()`) work STILL claims a
+        // sibling once backlog > 1 while sustained, or immediately on an independent burst.
+        checks!(
+            !dm((0, 5, true), d1, None, || false), !dm((1, 5, true), d1, None, || false),
+            dm((2, 5, true), d1, None, || false), !dm((2, 5, false), d1, None, || false),
+            dm((1, 5, true), d1, None, || true), dm((0, 5, false), d1, None, || true),
+        );
+        // G17P (`spill_join = false`) stays on `join` even at `pairs[p].0 == d2`, preventing a
+        // serialized depth-32 burst from spilling onto Pair 1 and hijacking the next frame's
+        // prefix pair; M5 (`spill_join = true`) preserves depth-spill to the idle sibling.
+        let p0_full = [(d2, 10u64, true), (0usize, 9u64, true)];
+        let p1_full = [(0usize, 10u64, true), (d2, 11u64, true)];
+        eqs!(
+            render_pair_for(&p0_full, d2, Some(0), false, false) => 0,
+            render_pair_for(&p0_full, d2, Some(0), true, false) => 0,
+            render_pair_for(&p1_full, d2, Some(1), false, false) => 1,
+            render_pair_for(&p0_full, d2, Some(0), false, true) => 1,
+            render_pair_for(&p1_full, d2, Some(1), false, true) => 0,
+            // Independent (`join == None`) still fans out onto Pair 1 on G17P.
+            render_pair_for(&[(2, 10, true), (0, 9, true)], d2, None, false, false) => 1,
+            render_pair_for(&[(1, 10, true), (0, 9, true)], d2, None, true, false) => 1,
+        );
+        // Full 36-deep serialized stream with `held == 1` stays on Pair 0 with 0 sibling claims
+        // and 0 pair switches; independent burst with `held == 2` alternates [0, 1, 0, 1, 0, 1].
+        let mut ser_claims = 0usize;
+        for depth in 0..d1 {
+            if dm((depth, depth as u64, true), d1, Some(0), || true) {
+                ser_claims += 1;
+            }
+            eqs!(render_pair_for(&[(depth, depth as u64, true)], d1, Some(0), true, false) => 0);
+        }
+        eqs!(ser_claims => 0);
+        let (mut indep_pairs, mut picked) = ([(0usize, 0u64, true); 2], [0usize; 6]);
+        for i in 0..6usize {
+            let p = render_pair_for(&indep_pairs, d2, None, true, false);
+            picked[i] = p;
+            indep_pairs[p].0 += 1;
+            indep_pairs[p].1 = (i + 1) as u64;
+        }
+        eqs!(picked => [0, 1, 0, 1, 0, 1]);
+        let s = 1_000_000_000u64;
+        eqs!(bo(0) => 4 * s, bo(1) => 8 * s, bo(4) => 64 * s, bo(9) => 64 * s,
+            st(0, 0) => 1, st(3, 63) => 4, st(255, 0) => 255, st(5, 64) => 0,
+            // Updating streak before computing backoff resets a useful sibling to 4 s immediately.
+            bo(st(0, 0).saturating_sub(1)) => 4 * s,
+            bo(st(1, 0).saturating_sub(1)) => 8 * s,
+            bo(st(4, 0).saturating_sub(1)) => 64 * s,
+            bo(st(4, 64).saturating_sub(1)) => 4 * s);
+    }
+
+    #[test]
     fn test_render_heavy_run() {
         use fence::render_heavy_run as rhr;
         let heavy = 20_000 * fence::COMMAND_TIMESTAMP_HZ / 1_000_000_000;
-        eqs!(rhr(0, 1000, 1000 + heavy - 1) => 0, rhr(0, 0, heavy * 4) => 0,
-            rhr(0, 1000, 1000 + heavy) => 1, rhr(1, 2000, 2000 + heavy) => 2,
-            rhr(2, 3000, 3000 + heavy - 1) => 0);
+        // G17P hysteresis mode: count up to 4, count down by 1 on short renders.
+        eqs!(rhr(0, 1000, 1000 + heavy - 1, true) => 0, rhr(0, 0, heavy * 4, true) => 0,
+            rhr(0, 1000, 1000 + heavy, true) => 1, rhr(1, 2000, 2000 + heavy, true) => 2,
+            rhr(2, 3000, 3000 + heavy - 1, true) => 1, rhr(4, 1000, 1000 + heavy, true) => 4,
+            rhr(4, 1000, 1000 + heavy - 1, true) => 3, rhr(3, 1000, 1000 + heavy - 1, true) => 2,
+            rhr(4, 9000, 1000, true) => 0);
+        // Default / M5 mode: any short render resets the run to 0.
+        eqs!(rhr(0, 1000, 1000 + heavy, false) => 1, rhr(1, 2000, 2000 + heavy, false) => 2,
+            rhr(2, 3000, 3000 + heavy - 1, false) => 0, rhr(4, 1000, 1000 + heavy, false) => 5,
+            rhr(4, 9000, 1000, false) => 0);
         let (slot, mut st) = (stamp_slot!(41), [0u64; 2]);
         let mut recs = [[1000, 1100, 1200, 1000 + heavy]; 2];
         for (r, s) in recs.iter_mut().zip(st.iter_mut()) {
