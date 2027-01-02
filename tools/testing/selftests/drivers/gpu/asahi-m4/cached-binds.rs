@@ -5,7 +5,7 @@ use core::mem::ManuallyDrop;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
+use std::sync::{Arc, Condvar as StdCondvar, Mutex as StdMutex, MutexGuard as StdGuard};
 use std::time::{Duration, Instant};
 
 type Error = i32;
@@ -30,13 +30,24 @@ macro_rules! mod_dev_dbg { ($($t:tt)*) => { () }; }
 
 // ---- Locks: a lock that is not free after five seconds is a deadlock.
 struct Mutex<T>(StdMutex<T>);
-type MutexGuard<'a, T> = StdGuard<'a, T>;
+struct MutexGuard<'a, T>(Option<StdGuard<'a, T>>);
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_ref().unwrap()
+    }
+}
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().unwrap()
+    }
+}
 impl<T> Mutex<T> {
-    fn lock(&self) -> StdGuard<'_, T> {
+    fn lock(&self) -> MutexGuard<'_, T> {
         let start = Instant::now();
         loop {
             match self.0.try_lock() {
-                Ok(guard) => return guard,
+                Ok(guard) => return MutexGuard(Some(guard)),
                 Err(std::sync::TryLockError::Poisoned(_)) => panic!("another thread failed"),
                 Err(_) => assert!(start.elapsed() < Duration::from_secs(5), "deadlock"),
             }
@@ -44,12 +55,20 @@ impl<T> Mutex<T> {
         }
     }
 }
-struct CondVar;
+struct CondVar(StdCondvar);
 impl CondVar {
-    fn wait<T>(&self, _: &mut StdGuard<'_, T>) {
-        unreachable!("these tests admit jobs through Vm::submit()")
+    fn new() -> Self {
+        Self(StdCondvar::new())
     }
-    fn notify_all(&self) {}
+    fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
+        let g = guard.0.take().unwrap();
+        let (g, wait) = self.0.wait_timeout(g, Duration::from_secs(5)).unwrap();
+        guard.0 = Some(g);
+        assert!(!wait.timed_out(), "deadlock");
+    }
+    fn notify_all(&self) {
+        self.0.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -59,6 +78,14 @@ impl<T> KVec<T> {
         Self(Vec::new())
     }
     fn push(&mut self, value: T, _: ()) -> Result {
+        self.0.push(value);
+        Ok(())
+    }
+    fn reserve(&mut self, count: usize, _: ()) -> Result {
+        self.0.reserve(count);
+        Ok(())
+    }
+    fn push_within_capacity(&mut self, value: T) -> Result<(), T> {
         self.0.push(value);
         Ok(())
     }
@@ -447,10 +474,10 @@ struct UatInner {
     shared: Mutex<UatShared>,
 }
 impl UatInner {
-    fn lock(&self) -> StdGuard<'_, UatShared> {
+    fn lock(&self) -> MutexGuard<'_, UatShared> {
         self.shared.lock()
     }
-    fn lock_m4_upper(&self, upper: bool) -> Result<Option<StdGuard<'_, UatShared>>> {
+    fn lock_m4_upper(&self, upper: bool) -> Result<Option<MutexGuard<'_, UatShared>>> {
         Ok((upper && self.m4_adopted).then(|| self.lock()))
     }
 }
@@ -520,7 +547,7 @@ impl Mappings {
         Ok(())
     }
     fn unmap_where(
-        &mut self, pred: impl Fn(&Va) -> bool, unmap: impl Fn(&mut VmInner, &Va) -> Result,
+        &mut self, pred: impl Fn(&Va) -> bool, mut unmap: impl FnMut(&mut VmInner, &Va) -> Result,
     ) -> Result {
         for va in std::mem::take(&mut self.vas) {
             if pred(&va) {
@@ -533,7 +560,7 @@ impl Mappings {
         Ok(())
     }
 }
-struct Reservation<'a>(StdGuard<'a, Mappings>);
+struct Reservation<'a>(MutexGuard<'a, Mappings>);
 impl Reservation<'_> {
     fn unmap_all(&mut self, unmap: impl Fn(&mut VmInner, &Va) -> Result) -> Result {
         self.0.unmap_where(|_| true, unmap)
@@ -547,8 +574,14 @@ impl Reservation<'_> {
         Some(VmBo { newest_bind: AtomicU64::new(newest), gem: gem.into() })
     }
     fn bo_unmap(&mut self, ctx: &mut StepContext<'_>, bo: &VmBo) -> Result {
-        assert!(ctx.lifetime.is_none(), "an object closed after its jobs needs no hold");
-        self.0.unmap_where(|va| core::ptr::eq(va.obj(), &*bo.gem), VmInner::unmap_gpuva)
+        let of_bo = |va: &Va| core::ptr::eq(va.obj(), &*bo.gem);
+        self.0.unmap_where(of_bo, |inner, va| inner.sm_step_unmap(OpUnmap(va), ctx).map(|_| ()))
+    }
+    fn unmap_object_where(
+        &mut self, gem: &gem::Object, matches: impl Fn(&Va) -> bool,
+        unmap: impl FnMut(&mut VmInner, &Va) -> Result,
+    ) -> Result {
+        self.0.unmap_where(|va| core::ptr::eq(va.obj(), gem) && matches(va), unmap)
     }
 }
 impl UnmapBatch for Reservation<'_> {
@@ -603,6 +636,12 @@ mod g17 {
 }
 mod residency {
     pub struct Lease;
+    pub struct Gate;
+    impl Gate {
+        pub fn needs_slow_enter(&self) -> bool {
+            false
+        }
+    }
 }
 mod lifetime {
     use super::*;
@@ -618,22 +657,15 @@ mod lifetime {
     impl VmLifetime {
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: Mutex(StdMutex::new(State {
-                    active: 0, active_vm: None, active_residency: None, commits: 0, blocked: false,
-                    quarantined: false, quarantine_gen: 0, draining: false, closed: false,
-                    cleanup_failed: false, close_ranges: None, unmaps: KVec::new(),
-                    objects: KVec::new(), held: KVec::new(),
-                })),
+                state: Mutex(StdMutex::new(/* @new_state */)),
                 has_active: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
-                changed: CondVar,
+                changed: CondVar::new(),
             })
         }
         /* @lifetime */
     }
-    pub struct VmJobGuard {
-        pub(super) lifetime: Arc<VmLifetime>,
-    }
+    /* @job_guard */
     /* @job_drop */
     pub struct MappingCommit {
         lifetime: Arc<VmLifetime>,
@@ -647,12 +679,16 @@ mod lifetime {
         pub bind_sequence: Arc<AtomicU64>,
         pub lifetime: Option<Arc<VmLifetime>>,
         pub status: Option<Arc<g17::status::VmStatus>>,
+        pub residency: Option<Arc<residency::Gate>>,
     }
     impl Vm {
         fn current_bind_sequence(&self) -> u64 {
             self.bind_sequence.load(Ordering::Acquire)
         }
         fn enter_retirement_residency(&self) {}
+        fn enter_residency(&self) -> Result<Option<residency::Lease>> {
+            Ok(None)
+        }
         fn untrack_shared_range(&self, _: u64, _: u64) {}
         fn untrack_shared_object_before(&self, _: &gem::Object, _: u64) {}
         fn defer_unmap(&self, _: u64, _: u64) -> Result<bool> {
@@ -660,18 +696,6 @@ mod lifetime {
         }
         fn drop_mappings_now(&self, _: &gem::Object) -> Result {
             unreachable!("these VMs have a lifetime")
-        }
-        fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64) -> Result {
-            let mut inner = self.gpuvm.lock_inner();
-            inner.with_deferred_tlbi(|inner| {
-                let of_close = |va: &Va| {
-                    core::ptr::eq(va.obj(), gem) && va.data().bind_sequence <= sequence
-                };
-                inner.0.unmap_where(of_close, VmInner::unmap_gpuva)
-            })?;
-            drop(inner);
-            self.bo_deferred_cleanup();
-            Ok(())
         }
         fn unmap_prepared_locked(
             &self, _: &mut Reservation<'_>, _: &mut bind::PreparedUserUnmap,
@@ -715,6 +739,7 @@ impl Vm {
             bind_sequence: Arc::new(AtomicU64::new(0)),
             lifetime: Some(VmLifetime::new()),
             status: None,
+            residency: None,
         }
     }
     fn bind(&self, gem: &gem::Object, addr: u64, cached: bool) {
@@ -753,28 +778,16 @@ impl Vm {
             self.drop_mappings(&handle).unwrap();
         }
     }
-    /// Admission, as in Vm::retain_job().
+    /// SUBMIT. `None` once the VM is destroyed.
     fn submit(&self) -> Option<Job> {
-        let lifetime = self.lifetime.as_ref().unwrap();
-        let start = Instant::now();
-        loop {
-            let mut state = lifetime.state.lock();
-            if state.closed {
-                return None;
-            }
-            if !state.draining {
-                if state.active == 0 {
-                    state.active_vm = Some(self.clone());
-                    lifetime.has_active.store(true, Ordering::Release);
-                }
-                state.active += 1;
-                let id = JOBS.fetch_add(1, Ordering::Relaxed) as u32;
-                return Some(Job(id, Some(VmJobGuard { lifetime: lifetime.clone() })));
-            }
-            drop(state);
-            assert!(start.elapsed() < Duration::from_secs(5), "admission never reopened");
-            std::thread::yield_now();
-        }
+        let guard = self.retain_job().ok()?;
+        let id = JOBS.fetch_add(1, Ordering::Relaxed) as u32;
+        self.release_submitted();
+        Some(Job(id, Some(guard)))
+    }
+    /// What the ioctl does with the VM once the queue has the job.
+    fn release_submitted(&self) {
+        /* @submitted */
     }
     fn held(&self) -> usize {
         self.lifetime.as_ref().unwrap().state.lock().held.len()
@@ -1023,6 +1036,248 @@ fn the_last_job_releases_what_was_held_and_the_vm_goes_on() {
     }
     vm.close(gem);
     assert!(freed(&pages));
+}
+
+/// A game whose frames overlap: the GPU always has a job. Each frame uses its own object, which the
+/// client closes once that frame is done.
+#[test]
+fn a_vm_that_is_never_idle_gives_closed_objects_back() {
+    for (firmware, m4) in UATS {
+        for cached in [false, true] {
+            reset();
+            let vm = Vm::create(firmware, m4);
+            let mut frames = std::collections::VecDeque::new();
+            let mut closed = Vec::new();
+            let mut most = 0;
+            for frame in 0..100 {
+                let gem = gem::Object::new(4);
+                let addr = VA + frame * 16 * PG;
+                vm.bind(&gem, addr, cached);
+                let job = vm.submit().unwrap();
+                assert!(job.write(addr, 4));
+                frames.push_back((job, gem));
+                if frames.len() > 2 {
+                    let (job, gem) = frames.pop_front().unwrap();
+                    drop(job);
+                    closed.push(gem.pages.clone());
+                    vm.close(gem);
+                }
+                most = most.max(closed.iter().filter(|pages| !freed(pages)).count());
+            }
+            // An object waits for the frames in flight, and a cached one once more for those that
+            // started before its unmap.
+            assert!(most <= 12, "{most} of {} closed objects kept", closed.len());
+            frames.into_iter().for_each(|(job, gem)| {
+                drop(job);
+                vm.close(gem);
+            });
+            gpu(|gpu| assert_eq!(gpu.freed.len() as u64, gpu.next_page));
+        }
+    }
+}
+
+/// Later jobs do not extend the wait, and only the end of the earlier ones ends it, in any order.
+#[test]
+fn a_closed_object_waits_for_the_jobs_accepted_before_the_close() {
+    for (firmware, m4) in UATS {
+        for newer_first in [false, true] {
+            reset();
+            let vm = Vm::create(firmware, m4);
+            let gem = gem::Object::new(4);
+            let pages = gem.pages.clone();
+            vm.bind(&gem, VA, false);
+            let mut jobs = vec![vm.submit().unwrap(), vm.submit().unwrap()];
+            vm.close(gem);
+            let mut later = vec![vm.submit().unwrap()];
+            drop(jobs.remove(usize::from(newer_first)));
+            for _ in 0..4 {
+                later.push(vm.submit().unwrap());
+                assert!(jobs[0].write(VA, 4), "unmapped under a job that can use it");
+            }
+            drop(jobs);
+            later.push(vm.submit().unwrap());
+            assert!(freed(&pages) && mapped() == 0);
+        }
+    }
+}
+
+/// Nothing stops a client from using an object after it closed the handle.
+#[test]
+fn a_job_that_wrote_through_a_closed_cached_mapping_is_waited_for() {
+    for (firmware, m4) in UATS {
+        for newer_binding in [false, true] {
+            reset();
+            let vm = Vm::create(firmware, m4);
+            let gem = gem::Object::new(4);
+            let pages = gem.pages.clone();
+            vm.bind(&gem, VA, true);
+            let other_handle = newer_binding.then(|| ARef::from(&*gem));
+            let before = vm.submit().unwrap();
+            vm.close(gem);
+            if let Some(gem) = &other_handle {
+                vm.bind(gem, VA + 16 * PG, true);
+            }
+            let after = vm.submit().unwrap();
+            assert!(after.write(VA, 4));
+            drop(before);
+            let mut later = vec![vm.submit().unwrap()];
+            assert_eq!(mapped(), if newer_binding { 4 } else { 0 }, "only what the close covers");
+            other_handle.into_iter().for_each(|handle| vm.close(handle));
+            later.push(vm.submit().unwrap());
+            assert!(!freed(&pages));
+            drop(after);
+            // What the second close covers waits for the jobs before that one.
+            for _ in 0..8 {
+                later.push(vm.submit().unwrap());
+                drop(later.remove(0));
+            }
+            assert!(freed(&pages) && mapped() == 0);
+        }
+    }
+}
+
+/// The same with a newer binding of the object, which the close does not cover.
+#[test]
+fn a_newer_binding_does_not_end_the_wait_for_such_a_job() {
+    for (firmware, m4) in UATS {
+        reset();
+        let vm = Vm::create(firmware, m4);
+        let gem = gem::Object::new(4);
+        let pages = gem.pages.clone();
+        vm.bind(&gem, VA, true);
+        let other_handle = ARef::from(&*gem);
+        let before = vm.submit().unwrap();
+        vm.close(gem);
+        vm.bind(&other_handle, VA + 16 * PG, false);
+        let after = vm.submit().unwrap();
+        assert!(after.write(VA, 4));
+        drop(before);
+        let later = vm.submit().unwrap();
+        assert!(mapped() == 4 && later.write(VA + 16 * PG, 4));
+        vm.unbind(VA + 16 * PG, 4);
+        vm.destroy();
+        vm.close(other_handle);
+        drop(later);
+        assert!(!freed(&pages));
+        drop(after);
+        assert!(freed(&pages));
+    }
+}
+
+/// The first job reference of a submission is taken before its commands are checked, the others
+/// after. The mappings they were checked against stay until the last command is done.
+#[test]
+fn all_commands_of_a_submission_keep_what_the_first_one_kept() {
+    reset();
+    let vm = Vm::create(UATS[0].0, UATS[0].1);
+    let gem = gem::Object::new(4);
+    let pages = gem.pages.clone();
+    vm.bind(&gem, VA, true);
+    let mut commands = KVec::new();
+    commands.push(vm.retain_job().unwrap(), GFP_KERNEL).unwrap();
+    vm.close(gem);
+    let mut later = vec![vm.submit().unwrap()];
+    vm.retain_jobs(1, &mut commands).unwrap();
+    drop(commands.remove(0));
+    later.push(vm.submit().unwrap());
+    assert!(later[1].write(VA, 4), "unmapped under the second command");
+    drop(commands);
+    for _ in 0..4 {
+        later.push(vm.submit().unwrap());
+        drop(later.remove(0));
+    }
+    assert!(freed(&pages));
+}
+
+/// A failed job may still run, so nothing is unmapped before the VM is idle.
+#[test]
+fn a_blocked_vm_unmaps_nothing_until_its_last_job() {
+    reset();
+    let vm = Vm::create(UATS[0].0, UATS[0].1);
+    let gem = gem::Object::new(4);
+    let pages = gem.pages.clone();
+    vm.bind(&gem, VA, true);
+    let before = vm.submit().unwrap();
+    vm.close(gem);
+    let failed = vm.submit().unwrap();
+    vm.lifetime.as_ref().unwrap().state.lock().blocked = true;
+    drop(before);
+    vm.release_submitted();
+    assert!(vm.submit().is_none() && mapped() == 4);
+    drop(failed);
+    assert!(freed(&pages) && mapped() == 0);
+    assert!(vm.submit().is_some());
+}
+
+/// The last job retires while a submission unmaps what was closed. It leaves the object to the
+/// unmap, and an idle client may never submit again.
+#[test]
+fn a_retirement_during_the_release_leaves_nothing_held() {
+    for (firmware, m4) in UATS {
+        reset();
+        let vm = Vm::create(firmware, m4);
+        let gem = gem::Object::new(4);
+        let pages = gem.pages.clone();
+        vm.bind(&gem, VA, true);
+        let before = vm.submit().unwrap();
+        vm.close(gem);
+        let last = vm.submit().unwrap();
+        drop(before);
+        let thread = Arc::new(StdMutex::new(None));
+        let (other, slot) = (vm.clone(), thread.clone());
+        *DURING_DOWNGRADE.lock().unwrap() = Some(Box::new(move || {
+            let retirement = std::thread::spawn(move || drop(last));
+            while other.lifetime.as_ref().unwrap().state.lock().active != 0 {
+                std::thread::yield_now();
+            }
+            *slot.lock().unwrap() = Some(retirement);
+        }));
+        vm.release_submitted();
+        // Without a release there was no unmap, and the job must not reach the next test.
+        let unused = DURING_DOWNGRADE.lock().unwrap().take();
+        drop(unused);
+        thread.lock().unwrap().take().expect("no unmap").join().unwrap();
+        assert!(freed(&pages) && mapped() == 0);
+    }
+}
+
+/// Threads of one client: two submit, two bind, unbind and close.
+#[test]
+fn threads_neither_free_early_nor_leak_nor_deadlock() {
+    for (firmware, m4) in UATS {
+        reset();
+        let vm = Vm::create(firmware, m4);
+        std::thread::scope(|scope| {
+            for thread in 0..2 {
+                let vm = &vm;
+                scope.spawn(move || {
+                    let mut jobs = std::collections::VecDeque::new();
+                    for i in 0..2000 {
+                        let job = vm.submit().unwrap();
+                        job.write(VA + (i % 8) * 16 * PG, 4);
+                        jobs.push_back(job);
+                        if jobs.len() > 2 + thread {
+                            jobs.pop_front();
+                        }
+                    }
+                });
+                scope.spawn(move || {
+                    for i in 0..1000 {
+                        let addr = VA + (thread as u64 * 4096 + i) * 16 * PG;
+                        let gem = gem::Object::new(4);
+                        vm.bind(&gem, addr, i % 3 != 0);
+                        vm.submit().unwrap().write(addr, 4);
+                        if i % 4 == 0 {
+                            vm.unbind(addr + PG, 2);
+                        }
+                        vm.close(gem);
+                    }
+                });
+            }
+        });
+        assert_eq!((mapped(), vm.held()), (0, 0));
+        gpu(|gpu| assert_eq!(gpu.freed.len() as u64, gpu.next_page, "leaked pages"));
+    }
 }
 
 /// Random clients: whatever the order, no page is freed early and none is kept in the end.

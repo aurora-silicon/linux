@@ -54,12 +54,18 @@ def main():
         code += '#define TEST_AVE_DUAL_ENGINE 1\n'
     if 'input_mem[2]' in header:
         code += '#define TEST_AVE_MPLANE 1\n'
+    if 'pm_held;' in header:
+        code += '#define TEST_AVE_SESSION_PM 1\n'
     code += source(recovery)
     for name in ('AVE_MAX_SLOTS', 'AVE_MAX_REFS', 'AVE_TILE_BUFS',
                  'AVE_ENTROPY_SETS', 'AVE_NEIGHBOUR_SETS', 'AVE_MAX_SESSIONS',
                  'AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS', 'AVE_MCTF_OUT_BUFS',
                  'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY'):
         code += re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)[0] + '\n'
+    for name in ('AVE_6070_LOWRES_RESULTS',):
+        m = re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)
+        if m:
+            code += m[0] + '\n'
     code += source((src / 'ave-regs.h').read_text())
     code += 'struct vb2_v4l2_buffer;\n'
     code += source((src / 'ave-cmp420.h').read_text())
@@ -78,7 +84,8 @@ def main():
     groups = {
         'ave-abi.c': ('ave_reply_9003',),
         'ave-fw.c': ('ave_fw_vcbar', 'ave_fw_code_base', 'ave_fw_lost', 'ave_fw_mark_broken', 'ave_fw_halt', 'ave_fw_stop_hung', 'ave_fw_shutdown',
-                     'ave_fw_runtime_suspend', 'ave_fw_prepare_restart', 'ave_fw_restore_data',
+                     'ave_fw_runtime_suspend', 'ave_fw_reap_after_reset', 'ave_fw_prepare_restart',
+                     'ave_fw_reap_ended', 'ave_fw_restore_data',
                      'ave_fw_range_valid', 'ave_fw_needs_data_alias', 'ave_dapf_admits', 'ave_fw_read_dapf',
                      'ave_fw_filter_admits', 'ave_fw_filter_gap', 'ave_fw_check_filter',
                      'ave_dart_read_own', 'ave_dart_map_table', 'ave_dart_unmap_table',
@@ -87,7 +94,8 @@ def main():
         'ave-sess.c': ('ave_sess_reply', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
         'ave-v4l2.c': ('ave_return_bufs', 'ave_buf_queue', 'ave_session_index',
                        'ave_session_count', 'ave_session_close', 'ave_session_attach',
-                       'ave_session_free', 'ave_session_quiesce',
+                       'ave_session_reap_ended', 'ave_session_cycled',
+                       'ave_session_make_room', 'ave_session_free', 'ave_session_quiesce',
                        'ave_session_end', 'ave_stop_streaming',
                        'ave_reset_drain', 'ave_job_ready', 'ave_job_fail', 'ave_poll_work'),
         'ave-ipc.c': ('ave_ipc_dispatch', 'ave_ipc_pump'),
@@ -108,6 +116,14 @@ def main():
         groups['ave-fw.c'] = tuple(n for n in groups['ave-fw.c'] if n not in
                                    ('ave_dart_audit_mappings', 'ave_dart_audit_debugfs'))
         code += '#define ave_dart_audit_debugfs(ave) ave_dart_audit(ave, "debugfs")\n'
+    # Older drivers free ended sessions only in the restart itself.
+    reap_first = ('ave_fw_reap_after_reset', 'ave_fw_reap_ended', 'ave_session_reap_ended',
+                  'ave_session_cycled', 'ave_session_make_room')
+    has_reap_first = 'ave_fw_reap_ended(' in fw
+    if has_reap_first:
+        code += '#define TEST_AVE_REAP_FIRST 1\n'
+        for name in ('AVE_RESTART_TRIES', 'AVE_RESTART_WAIT_MS'):
+            code += re.search(r'^#define ' + name + r'\b[^\n]+', (src / 'ave-v4l2.c').read_text(), re.M)[0] + '\n'
     has_data_alias_helper = not args.ref or 'ave_fw_needs_data_alias(' in (src / 'ave-fw.c').read_text()
     for filename, names in groups.items():
         text = (src / filename).read_text()
@@ -116,10 +132,21 @@ def main():
             # checks the alias inline instead.
             if name == 'ave_fw_needs_data_alias' and not has_data_alias_helper:
                 continue
+            if name in reap_first and not has_reap_first:
+                continue
             # Older drivers close the session inline in ave_session_end().
             if args.ref and name == 'ave_session_quiesce' and 'ave_session_quiesce(' not in text:
                 continue
             code += function(text, name)
+    # The boundary replaces ave_v4l2_suspend(); test the driver's own as well.
+    # Older drivers restart the coprocessor through other helpers.
+    v4l2 = (src / 'ave-v4l2.c').read_text()
+    if not args.ref or 'ave_session_cycled(' in v4l2:
+        code += '#define TEST_AVE_OWN_SUSPEND 1\n'
+        code += function(v4l2, 'ave_v4l2_suspend').replace(
+            'void ave_v4l2_suspend(', 'static void driver_v4l2_suspend(')
+        code += function(v4l2, 'ave_session_reopen').replace(
+            'int ave_session_reopen(', 'static int driver_session_reopen(')
     if has_data_alias_helper:
         code += '#define TEST_AVE_DATA_ALIAS_HELPER 1\n'
     code += (here / 'recovery-test.c').read_text()

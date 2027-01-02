@@ -319,6 +319,7 @@ static int enclave_error, enclave_calls, mcc_calls;
 #define spin_table_unhold_parked() (assert(held), held = false)
 #define apple_sleep_coprocs_check_all() 0
 #define pm_wakeup_pending() (++wake_checks == wake_on_check)
+#define apple_sleep_wakeup_pending() pm_wakeup_pending()
 #define apple_sleep_enclave_stop_all() (enclave_calls++, enclave_error)
 
 static inline void t6041_mcc_active(struct t6041_sleep *s)

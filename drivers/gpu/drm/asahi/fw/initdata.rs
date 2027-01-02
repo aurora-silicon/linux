@@ -1077,11 +1077,13 @@ pub(crate) mod raw {
         pub(crate) unk_8900: u32,
         pub(crate) pending_submissions: AtomicU32,
         pub(crate) max_power: u32,
-        pub(crate) max_pstate_scaled: u32,
-        pub(crate) max_pstate_scaled_2: u32,
+        /// Performance ceilings, in hundredths of a state. The firmware reads all three each
+        /// time it chooses a state, so `update_globals()` may change them while it runs.
+        pub(crate) max_pstate_scaled: AtomicU32,
+        pub(crate) max_pstate_scaled_2: AtomicU32,
         pub(crate) unk_8914: u32,
         pub(crate) unk_8918: u32,
-        pub(crate) max_pstate_scaled_3: u32,
+        pub(crate) max_pstate_scaled_3: AtomicU32,
         pub(crate) unk_8920: u32,
         pub(crate) power_zone_count: u32,
         pub(crate) avg_power_filter_tc_periods: u32,

@@ -32,7 +32,9 @@ pre = pre.replace('struct vb2_buffer { struct { size_t length; bool dbuf_mapped;
                   'struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; void *cpu; size_t payload; u64 timestamp; };')
 pre = pre.replace('struct avd_comp comp; unsigned int bank;', 'struct avd_comp comp; unsigned int bank; struct { unsigned int width,height,bit_depth; } vp9;')
 pre = pre.replace('struct vb2_v4l2_buffer *dst; } bufs;', 'struct vb2_v4l2_buffer *src,*dst; } bufs;')
-pre = pre.replace('unsigned int fifo_idx, pp_total;', 'unsigned int fifo_idx, pp_total, max_frames; int ctrl_hdl; bool scratch_sized; enum avd_image_fmt scratch_fmt;')
+pre = pre.replace('unsigned int fifo_idx, pp_total;', 'unsigned int fifo_idx, pp_total, max_frames; int ctrl_hdl; bool scratch_sized, frame_refused; enum avd_image_fmt scratch_fmt;')
+pre = pre.replace('static bool avd_backend_is_qfw(const struct avd_dev *d) { return d->queued; }',
+                  'static bool apple_backend;\nstatic bool avd_backend_is_qfw(const struct avd_dev *d) { return !apple_backend && d->queued; }')
 pre = pre.replace('static int avd_buf_alloc(struct avd_dev *d, struct avd_buf *b, size_t n)',
                   '#ifdef AVD_TEST_VP_READY\nstatic struct avd_ctx *allocating_ctx;\nstatic int fail_alloc_after;\nstatic bool avd_vp9_ready(struct avd_ctx *);\n#endif\nstatic int avd_buf_alloc(struct avd_dev *d, struct avd_buf *b, size_t n)')
 pre = pre.replace('{ (void)d; free(b->cpu); b->cpu = calloc(1,n);',
@@ -61,8 +63,8 @@ enum vb2_buffer_state { STATE_DUMMY };
 #define kzalloc(n,f) calloc(1,n)
 #define kfree(p) free((void *)(p))
 static bool vp_feature = true;
-static bool avd_qfw_has_vp_done(const struct avd_dev *d) { return d->queued && vp_feature; }
-static bool avd_backend_is_open(const struct avd_dev *d) { return !d->queued; }
+static bool avd_qfw_has_vp_done(const struct avd_dev *d) { return !apple_backend && d->queued && vp_feature; }
+static bool avd_backend_is_open(const struct avd_dev *d) { return !apple_backend && !d->queued; }
 static void *vb2_plane_vaddr(struct vb2_buffer *b,int p) { (void)p;return b->cpu; }
 static size_t vb2_get_plane_payload(struct vb2_buffer *b,int p) { (void)p;return b->payload; }
 static struct vb2_v4l2_buffer *current_src,*current_dst;
@@ -226,6 +228,75 @@ int main(int argc,char **argv) {
  avd_vp9_done(&ctx,&src,&dst[1].base.vb,VB2_BUF_STATE_ERROR);
  assert(!p->bank[1].busy&&avd_vp9_ready(&ctx));
  assert(!memcmp(&adapted,&p->frame_context[0],sizeof(adapted)));
+ /*
+  * A lost frame leaves its table without the update that later frames expect:
+  * they are refused, whichever table they load, until a frame resets it.
+  */
+ const u32 inter = V4L2_VP9_FRAME_FLAG_SHOW_FRAME | V4L2_VP9_FRAME_FLAG_REFRESH_FRAME_CTX;
+ const u32 key = inter | V4L2_VP9_FRAME_FLAG_KEY_FRAME;
+ for (unsigned int loss = 0; loss < 6; loss++) {
+  current_dst = &dst[0].base.vb;
+  frame.idx = 0;
+  /* The first round starts with the frame that failed above. */
+  if (loss) {
+   params.flags = loss > 3 ? inter | V4L2_VP9_FRAME_FLAG_PARALLEL_DEC_MODE : inter;
+   if (loss == 1) {
+    /* Refused for its size, which avd_queue_submit_work() notes. */
+    params.frame_width_minus_1 = 1983;
+    assert(avd_vp9_run(&ctx) == -EINVAL);
+    params.frame_width_minus_1 = 1919;
+    ctx.frame_refused = true;
+   } else {
+    /*
+     * Cut off by a reset: before, then after its table was adapted, then with
+     * a table that needs no result, but without its motion vectors, last with
+     * a key frame behind it, which does not depend on it.
+     */
+    assert(!avd_vp9_run(&ctx) && avd_vp9_ready(&ctx) == (loss > 3));
+    if (loss == 3)
+     avd_vp9_vp_done(&ctx, &dst[0].base.vb);
+    if (loss == 5) {
+     current_dst = &dst[1].base.vb;
+     frame.idx = 1;
+     params.flags = key;
+     assert(!avd_vp9_run(&ctx));
+    }
+    avd_vp9_done(&ctx, &src, &dst[0].base.vb, VB2_BUF_STATE_ERROR);
+    if (loss == 5)
+     avd_vp9_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+    current_dst = &dst[0].base.vb;
+    frame.idx = 0;
+   }
+  }
+  assert(avd_vp9_ready(&ctx));
+  if (loss != 3 && loss != 5) {
+   struct v4l2_vp9_frame_context stale[4];
+
+   memcpy(stale, p->frame_context, sizeof(stale));
+   params.flags = inter;
+   for (unsigned int idx = 0; idx < 4; idx++) {
+    params.frame_context_idx = idx;
+    assert(avd_vp9_run(&ctx) == -EINVAL && !dst[0].bank);
+   }
+   params.frame_context_idx = 0;
+   assert(!memcmp(stale, p->frame_context, sizeof(stale)));
+   params.flags = loss == 1 ? V4L2_VP9_FRAME_FLAG_SHOW_FRAME | V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT : key;
+   assert(!avd_vp9_run(&ctx));
+   avd_vp9_vp_done(&ctx, &dst[0].base.vb);
+  } else {
+   params.flags = inter;
+   assert(!avd_vp9_run(&ctx));
+   avd_vp9_vp_done(&ctx, &dst[0].base.vb);
+  }
+  /* The stream goes on. */
+  current_dst = &dst[1].base.vb;
+  frame.idx = 1;
+  params.flags = inter;
+  assert(!avd_vp9_run(&ctx) && dst[1].bank == 2);
+  avd_vp9_done(&ctx, &src, &dst[0].base.vb, VB2_BUF_STATE_DONE);
+  avd_vp9_vp_done(&ctx, &dst[1].base.vb);
+  avd_vp9_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+ }
  for(unsigned int mode=0;mode<3;mode++) {
   params.flags=mode==0?0:mode==1?V4L2_VP9_FRAME_FLAG_REFRESH_FRAME_CTX|V4L2_VP9_FRAME_FLAG_PARALLEL_DEC_MODE:V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT;
   current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_vp9_run(&ctx));
@@ -332,24 +403,78 @@ int main(int argc,char **argv) {
   seg->flags = 0;
   assert(!seg_features(&ctx, NULL, 0));
   *seg = saved;}
+ /* Temporal map updates must set VP9_SEG_TEMPORAL_UPDATE even without UPDATE_DATA. */
+ params.seg.flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+                    V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+                    V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE;
+ assert((make_flags1(&ctx, &keep) &
+         (VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) | VP9_SEG_TEMPORAL_UPDATE(1) | VP9_SEG_ABS(1))) ==
+        (VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) | VP9_SEG_TEMPORAL_UPDATE(1)));
+ params.seg.flags = V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP |
+                    V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE |
+                    V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE;
+ assert(!(make_flags1(&ctx, &keep) &
+          (VP9_SEG_ENABLED(1) | VP9_SEG_UPDATE_MAP(1) | VP9_SEG_TEMPORAL_UPDATE(1) | VP9_SEG_ABS(1))));
  params.seg.flags = 0;
- /* The firmware transport still needs the format's size: smaller and larger frames are refused. */
+ /*
+  * On open-queue, smaller frames decode in place into the capture buffers
+  * (including overlapping size changes across the two picture banks), while
+  * larger frames are refused. Proprietary firmware backends still require the
+  * format's exact size and keep the 64-pixel floor.
+  */
+ params=(struct v4l2_ctrl_vp9_frame){.flags=V4L2_VP9_FRAME_FLAG_KEY_FRAME|V4L2_VP9_FRAME_FLAG_SHOW_FRAME,
+  .frame_width_minus_1=1919,.frame_height_minus_1=1079,.bit_depth=8};
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_vp9_run(&ctx));
+ reference=dst[0];reference.vp9.width=1920;reference.vp9.height=1080;
+ unsigned int seg_before_shrink=p->seg_cur;
+ params.flags=V4L2_VP9_FRAME_FLAG_SHOW_FRAME;
  params.frame_width_minus_1=959;params.frame_height_minus_1=539;
- current_dst=&dst[0].base.vb;frame.idx=0;assert(avd_vp9_run(&ctx)==-EINVAL);
+ current_dst=&dst[1].base.vb;frame.idx=1;assert(!avd_vp9_run(&ctx));
+ assert(dst[1].vp9.width==960&&dst[1].vp9.height==540&&p->seg_cur==(seg_before_shrink^1)&&p->seg_reset);
+ avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+ avd_vp9_done(&ctx,&src,&dst[1].base.vb,VB2_BUF_STATE_DONE);
+ reference.vp9.width=1920;reference.vp9.height=1088;
+ params.flags=V4L2_VP9_FRAME_FLAG_KEY_FRAME|V4L2_VP9_FRAME_FLAG_SHOW_FRAME;
  params.frame_width_minus_1=1983;params.frame_height_minus_1=1087;
  current_dst=&dst[1].base.vb;frame.idx=1;assert(avd_vp9_run(&ctx)==-EINVAL);
- /* The firmware transport keeps the 64-pixel floor. */
+ apple_backend=true;
+ params.frame_width_minus_1=959;params.frame_height_minus_1=539;
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(avd_vp9_run(&ctx)==-EINVAL);
+ apple_backend=false;
+ /* Sub-64x64 into 64x64 works on open-queue, and remains refused on proprietary firmware. */
  ctx.decoded_fmt.fmt.pix_mp.width=64;ctx.decoded_fmt.fmt.pix_mp.height=64;
  ctx.decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline=64;
  params=(struct v4l2_ctrl_vp9_frame){.flags=V4L2_VP9_FRAME_FLAG_KEY_FRAME|V4L2_VP9_FRAME_FLAG_SHOW_FRAME,
   .frame_width_minus_1=31,.frame_height_minus_1=15,.bit_depth=8};
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_vp9_run(&ctx));
+ assert(dst[0].vp9.width==32&&dst[0].vp9.height==16);
+ avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+ params.frame_width_minus_1=1919;params.frame_height_minus_1=1087;
+ assert(avd_vp9_run(&ctx)==-EINVAL);
+ apple_backend=true;
+ params.frame_width_minus_1=31;params.frame_height_minus_1=15;
  current_dst=&dst[0].base.vb;frame.idx=0;assert(avd_vp9_run(&ctx)==-EINVAL);
+ apple_backend=false;
  avd_vp9_stop(&ctx);assert(!avd_vp9_ready(&ctx));
  /* Old firmware and the legacy transport allocate only one bank. */
  for(unsigned int mode=0;mode<2;mode++) {
   dev.queued=mode;vp_feature=false;assert(!avd_vp9_start(&ctx));p=ctx.priv;
-  assert(p->nbanks==1&&ctx.max_frames==1);avd_vp9_stop(&ctx);
+  assert(p->nbanks==1&&ctx.max_frames==1);
+  /* No frame has set a table yet: a stream cannot start with an inter frame. */
+  ctx.decoded_fmt.fmt.pix_mp.width=128;ctx.decoded_fmt.fmt.pix_mp.height=128;
+  ctx.decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline=128;
+  params.frame_width_minus_1=127;params.frame_height_minus_1=127;
+  params.flags=inter;current_dst=&dst[0].base.vb;frame.idx=0;assert(avd_vp9_run(&ctx)==-EINVAL);
+  /* It is retired before the key frame is prepared, see check_refused_first_frame(). */
+  ctx.frame_refused=true;avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_ERROR);
+  params.flags=key;assert(!avd_vp9_run(&ctx));avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+  params.flags=inter;assert(!avd_vp9_run(&ctx));avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+  avd_vp9_stop(&ctx);
  }
+ ctx.decoded_fmt.fmt.pix_mp.width=64;ctx.decoded_fmt.fmt.pix_mp.height=64;
+ ctx.decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline=64;
+ params=(struct v4l2_ctrl_vp9_frame){.flags=V4L2_VP9_FRAME_FLAG_KEY_FRAME|V4L2_VP9_FRAME_FLAG_SHOW_FRAME,
+  .frame_width_minus_1=31,.frame_height_minus_1=15,.bit_depth=8};
  /* On the legacy transport a frame below 64x64 decodes into a 64x64 CAPTURE buffer. */
  dev.queued=false;vp_feature=false;assert(!avd_vp9_start(&ctx));p=ctx.priv;
  current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_vp9_run(&ctx));

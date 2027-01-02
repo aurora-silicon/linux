@@ -1205,7 +1205,7 @@ static int sn201202x_init(struct sn201202x *sn)
 		cancel_delayed_work_sync(&sn->ldcm_work);
 	/*
 	 * A command still running when the probe left the boot power state (tipd_init():
-	 * tipd_boot_power_on()) is no reason to give the port up: try again later.
+	 * tipd_apple_boot_power_on()) is no reason to give the port up: try again later.
 	 */
 	return ret == -EBUSY ? -EPROBE_DEFER : ret;
 }
@@ -1486,6 +1486,8 @@ VISIBLE_IF_KUNIT int __maybe_unused sn201202x_resume(struct device *dev)
 		tipd_usb_wake(tps, false);
 		err = tipd_resume(tps);
 	} else {
+		/* Not woken: still drop the wake arm and start the poll again. */
+		tipd_resume_events(tps);
 		/* It can't say whether a cable came or went. */
 		apple_sleep_plug_changed(dev);
 	}
@@ -1500,6 +1502,7 @@ EXPORT_SYMBOL_IF_KUNIT(sn201202x_resume);
 /*
  * A port whose result came during the entry and whose mitigation failed: the prepare's
  * rule, no sleep without a dry result or an acknowledged mitigation. The retry is frozen.
+ * A controller that was reset since has forgotten the mitigation; the setup repeats it.
  */
 static bool sn201202x_sleep_unmitigated(struct sn201202x *sn)
 {
@@ -1507,9 +1510,9 @@ static bool sn201202x_sleep_unmitigated(struct sn201202x *sn)
 
 	guard(mutex)(&tps->lock);
 	if (!tps->contaminant_ops || tps->contaminant == TYPEC_CONTAMINANT_NONE ||
-	    sn->ldcm_mitigated)
+	    (sn->ldcm_mitigated && !sn->cd.pm.setup_pending))
 		return false;
-	dev_warn(tps->dev, "connector not dry and its mitigation failed, not sleeping\n");
+	dev_warn(tps->dev, "connector not dry and not protected, not sleeping\n");
 	return true;
 }
 

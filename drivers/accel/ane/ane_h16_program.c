@@ -7,6 +7,7 @@
 #include <linux/math64.h>
 #include <linux/freezer.h>
 #include <linux/module.h>
+#include <linux/ratelimit.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 
@@ -835,6 +836,8 @@ static int h16_fail(struct ane_h16_session *s, int error)
 		WRITE_ONCE(s->quarantined, true);
 		ane_h16_pending_fail_all(&s->pending, s->error);
 		wake_up_all(&s->wake);
+		if (s->transport && s->transport->ops && s->transport->ops->wake)
+			s->transport->ops->wake(s->transport->ctx);
 		s->ops->log(s->ctx, "program quarantine", (u64)-s->error, 0);
 		if (s->ops->hung)
 			s->ops->hung(s->ctx, s->error);
@@ -1629,6 +1632,8 @@ struct h16_program_binds {
 	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX];
 	struct ane_h16_process_binding scratch;
 	unsigned int count;
+	/* Which validator refused the program; valid on -ENOEXEC. */
+	unsigned int fail_stage;
 };
 
 /*
@@ -1640,6 +1645,9 @@ struct h16_load_work {
 	struct h16_program_binds binds;
 };
 
+/* LOAD refusals come from userspace input: log a burst, then stay quiet. */
+static DEFINE_RATELIMIT_STATE(h16_load_reject_rs, 5 * HZ, 8);
+
 /* Pure checks of the program and its process descriptors; nothing is mapped. */
 static int h16_program_bind(const struct ane_h16_program *p,
 			    const struct ane_h16_hwx_snapshot *snapshot,
@@ -1649,16 +1657,21 @@ static int h16_program_bind(const struct ane_h16_program *p,
 {
 	int ret;
 
+	b->fail_stage = 1;
 	ret = ane_h16_fixed_sections_validate(&p->hwx, aux, aux_size);
-	if (!ret)
+	if (!ret) {
+		b->fail_stage = 2;
 		ret = ane_h16_process_bindings(&p->hwx, aux[ANE_H16_AUX_GENERIC],
 					       aux_size[ANE_H16_AUX_GENERIC], b->bindings,
 					       &b->count, &b->scratch);
-	if (!ret)
+	}
+	if (!ret) {
+		b->fail_stage = 3;
 		ret = ane_h16_operation_validate(snapshot, &p->hwx,
 						 aux[ANE_H16_AUX_OPERATION],
 						 aux_size[ANE_H16_AUX_OPERATION],
 						 b->bindings, b->count, &b->scratch);
+	}
 	return ret;
 }
 
@@ -2069,6 +2082,8 @@ static int h16_session_load(struct ane_h16_session *s,
 	}
 
 	ret = ane_h16_hwx_snapshot_check(snapshot);
+	if (ret == -ENOEXEC && __ratelimit(&h16_load_reject_rs))
+		s->ops->log(s->ctx, "LOAD rejected: snapshot", (u64)-ret, 0);
 	if (ret)
 		goto relock_free;
 	p = kzalloc_obj(*p);
@@ -2092,8 +2107,15 @@ static int h16_session_load(struct ane_h16_session *s,
 	if (!ret)
 		ret = ane_h16_load_plan_build(&p->hwx, &p->plan);
 	/* An HWX runs only on the engine generation it was compiled for. */
-	if (!ret && p->hwx.subtype != s->transport->soc->hwx_subtype)
+	if (!ret && p->hwx.subtype != s->transport->soc->hwx_subtype) {
+		if (__ratelimit(&h16_load_reject_rs))
+			s->ops->log(s->ctx, "LOAD rejected: subtype", p->hwx.subtype,
+				    s->transport->soc->hwx_subtype);
 		ret = -ENOEXEC;
+	} else if (ret == -ENOEXEC && __ratelimit(&h16_load_reject_rs)) {
+		s->ops->log(s->ctx, "LOAD rejected: hwx", p->hwx.fail_at,
+			    snapshot->size);
+	}
 	if (!ret)
 		ret = h16_external_validate(s, &p->hwx, bank_count, ext, ext_count);
 	if (!ret && bank_count > 1) {
@@ -2127,6 +2149,8 @@ static int h16_session_load(struct ane_h16_session *s,
 	 * the next LOAD is not blocked by it.
 	 */
 	ret = h16_program_bind(p, snapshot, aux, aux_size, &work->binds);
+	if (ret == -ENOEXEC && __ratelimit(&h16_load_reject_rs))
+		s->ops->log(s->ctx, "LOAD rejected: bind", work->binds.fail_stage, 0);
 	if (ret)
 		goto relock_free;
 
@@ -2168,6 +2192,8 @@ static int h16_session_load(struct ane_h16_session *s,
 			      &work->layout, unlock_session);
 	s->mapping--;
 	wake_up_all(&s->wake);
+	if (ret == -ENOEXEC && __ratelimit(&h16_load_reject_rs))
+		s->ops->log(s->ctx, "LOAD rejected: map", (u64)-ret, 0);
 
 	if (!ret) {
 		h16_drain(s);
@@ -2553,7 +2579,8 @@ int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_e
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_peer_unset);
 
-static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size);
+static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size,
+		      const struct ane_h16_pending *self);
 
 /*
  * Serve the firmware outside any request. With a peer endpoint set it asks
@@ -2601,7 +2628,7 @@ int ane_h16_session_service_peer(struct ane_h16_session *s, u32 *pending_out,
 		if (ret)
 			break;
 		serviced = true;
-		ret = h16_report(s, report, size);
+		ret = h16_report(s, report, size, NULL);
 		if (ret == -ENOENT || ret == -ENOMSG) {
 			s->peer_reports++;
 			ret = 0;
@@ -2756,11 +2783,14 @@ static void h16_trace_report(struct h16_execute_trace *trace, const u8 *report,
 }
 
 /* Dispatch by key, including timing, even when another caller polls the ring. */
-static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size)
+static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size,
+		      const struct ane_h16_pending *self)
 {
+	struct ane_h16_pending *matched = NULL;
 	struct ane_h16_event event;
 	unsigned int i;
 	u64 now = h16_now(s);
+	int ret;
 
 	if (!ane_h16_event_decode(report, size, ANE_FW_IO_T2H, &event)) {
 		for (i = 0; i < ANE_H16_PENDING_MAX; i++) {
@@ -2769,6 +2799,7 @@ static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size)
 
 			if (!p || p->key.uuid != event.key.uuid)
 				continue;
+			matched = p;
 			r = container_of(p, struct h16_request, pending);
 			h16_trace_report(&r->trace, report, size, p, now);
 			if (event.state == 1)
@@ -2776,8 +2807,13 @@ static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size)
 			break;
 		}
 	}
-	return ane_h16_pending_dispatch(&s->pending, report, size, ANE_FW_IO_T2H,
-					(unsigned long)div_u64(now, NSEC_PER_USEC));
+	ret = ane_h16_pending_dispatch(&s->pending, report, size, ANE_FW_IO_T2H,
+				       (unsigned long)div_u64(now, NSEC_PER_USEC));
+	if (s->transport->ops->wake &&
+	    (s->pending.quarantined ||
+	     (matched && matched != self && !READ_ONCE(matched->active))))
+		s->transport->ops->wake(s->transport->ctx);
+	return ret;
 }
 
 /* Wait for this request, serving all keys under the session mutex. */
@@ -2794,7 +2830,7 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 		u32 pending;
 
 		/* A request that already ended keeps its own result. */
-		if (!request->active) {
+		if (!ane_fw_request_active(&request->active)) {
 			ret = request->status;
 			break;
 		}
@@ -2810,7 +2846,7 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 		ret = ane_fw_transport_consume(t, report, ANE_H16_REPORT_MAX, &size);
 		if (!ret) {
 			s->peer_empty_irqs = 0;
-			ret = h16_report(s, report, size);
+			ret = h16_report(s, report, size, request);
 			if (ret == -ENOENT || ret == -ENOMSG)
 				trace->other++;
 			else if (ret < 0)
@@ -2842,17 +2878,19 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 		 * overlap. Only the pause runs unlocked: servicing the mailbox
 		 * and fault state touches shared transport state.
 		 */
-		if (s->lock && t->ops->service) {
-			t->ops->service(t->ctx);
+		if (s->lock && (t->ops->service || t->ops->pause)) {
+			if (t->ops->service)
+				t->ops->service(t->ctx);
 			mutex_unlock(s->lock);
 			if (t->ops->pause)
-				t->ops->pause(t->ctx, now - start);
-			else
+				t->ops->pause(t->ctx, now - start, &request->active);
+			else if (ane_fw_request_active(&request->active))
 				ane_fw_poll_pause(now - start);
 			mutex_lock(s->lock);
 		} else if (s->lock) {
 			mutex_unlock(s->lock);
-			t->ops->relax(t->ctx, now - start);
+			if (ane_fw_request_active(&request->active))
+				t->ops->relax(t->ctx, now - start);
 			mutex_lock(s->lock);
 		} else {
 			t->ops->relax(t->ctx, now - start);

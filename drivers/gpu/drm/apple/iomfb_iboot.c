@@ -16,6 +16,7 @@
 
 #include <kunit/static_stub.h>
 #include <linux/aperture.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
@@ -39,6 +40,7 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_probe_helper.h>
 
 #include "afk.h"
@@ -49,9 +51,10 @@
 #include "dcp-internal.h"
 #include "ibootep.h"
 #include "iomfb_iboot.h"
+#include "iomfb_internal.h"
+#include "parser.h"
 #include "t8152_display.h"
 
-#define DCP_IBOOT_HPD_TIMEOUT_MS	10000
 /* RTKit's oslog system endpoint */
 #define DCP_IBOOT_RTKIT_EP_OSLOG	8
 /* The coprocessor's CPU control (bit 4: run) and status registers */
@@ -83,6 +86,10 @@ static void dcp_iboot_rtk_recv(void *cookie, u8 endpoint, u64 message)
 		break;
 	case DPTX_ENDPOINT:
 		ep = READ_ONCE(dcp->dptxep);
+		break;
+	case DPAVSERV_ENDPOINT:
+		/* Pairs with publication before afk_start() in iboot_hdr_start(). */
+		ep = smp_load_acquire(&dcp->dcpavservep);
 		break;
 	case AV_ENDPOINT:
 		/* Pairs with smp_store_release() in avep_init(). */
@@ -255,7 +262,8 @@ static int dcp_iboot_boot(struct dcp_iboot *ib)
 	struct apple_rtkit *rtk;
 	int ret;
 
-	if ((!ib->disp.hdmi && wake) || dcp_iboot_handoff_quiesced(ib)) {
+	if ((!ib->disp.hdmi && wake) || ib->untouched ||
+	    dcp_iboot_handoff_quiesced(ib)) {
 		if (wake) {
 			ret = dcp_iboot_check_wake(dcp);
 			if (ret)
@@ -559,7 +567,7 @@ static int dcp_iboot_boot_surface(struct dcp_iboot *ib)
 	if (ret)
 		return ret;
 	ib->front = 0;
-	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[0], width, height, stride);
+	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[0], width, height, stride, false);
 	dev_info(ib->dcp->dev, "boot surface %ux%u at %pad: %d\n", width, height,
 		 &ib->scan_dva[0], ret);
 	return ret;
@@ -589,38 +597,52 @@ int dcp_iboot_get_modes(struct dcp_iboot *ib)
 }
 
 /*
- * Wait until the firmware reports a sink with modes, as the bootloader does.
- * Nothing on the iBoot interface announces the sink, so GET_HPD is asked
- * every 100 ms; the J873g ports took 268 to 328 ms after power on.
+ * Look whether the firmware reports a sink with modes, as the bootloader does:
+ * 0, or -EAGAIN until ib->sink_deadline. Nothing on the iBoot interface
+ * announces the sink, so GET_HPD is asked every DCP_IBOOT_HPD_POLL_MS, with
+ * @again from the second time on; the J873g ports took 268 to 328 ms after
+ * power on.
  *
  * The HDMI converter needs the firmware's help while it trains an FRL link to
  * the sink (HDMI 2.1). Its requests do not show on the HPD line, so pass one on
  * each time once the DP link runs at HBR3, as dcp-hdmi.c does: without them
  * every training fails, and the modes come only after 6 s, for TMDS.
  */
-int dcp_iboot_wait_hpd(struct dcp_iboot *ib)
+int dcp_iboot_poll_hpd(struct dcp_iboot *ib, bool again)
 {
-	unsigned long timeout = jiffies + msecs_to_jiffies(DCP_IBOOT_HPD_TIMEOUT_MS);
 	struct t8152_display *disp = &ib->disp;
 	u32 timings = 0, colors = 0;
 	int hpd;
 
-	do {
-		hpd = ibootep_get_hpd(ib->dcp, &timings, &colors);
-		if (hpd > 0 && timings && colors) {
-			dev_info(ib->dcp->dev, "sink: %u timing, %u color modes\n",
-				 timings, colors);
-			return 0;
-		}
-		msleep(100);
-		if ((disp->hdmi || disp->on_hdmi) &&
-		    READ_ONCE(disp->port[0].link_rate) == LINK_RATE_HBR3)
-			t8152_dptx_sink_irq(disp, 0);
-	} while (time_before(jiffies, timeout));
+	if (again && (disp->hdmi || disp->on_hdmi) &&
+	    READ_ONCE(disp->port[0].link_rate) == LINK_RATE_HBR3)
+		t8152_dptx_sink_irq(disp, 0);
+	hpd = ibootep_get_hpd(ib->dcp, &timings, &colors);
+	if (hpd > 0 && timings && colors) {
+		dev_info(ib->dcp->dev, "sink: %u timing, %u color modes\n",
+			 timings, colors);
+		return 0;
+	}
+	if (time_before(jiffies, ib->sink_deadline))
+		return -EAGAIN;
 
 	dev_err(ib->dcp->dev, "no sink (hpd %d, %u timing, %u color modes)\n", hpd,
 		timings, colors);
 	return hpd < 0 ? hpd : -ENODEV;
+}
+
+/* The same until there is a sink or the time is up. */
+int dcp_iboot_wait_hpd(struct dcp_iboot *ib)
+{
+	bool again = false;
+	int ret;
+
+	ib->sink_deadline = jiffies + msecs_to_jiffies(DCP_IBOOT_HPD_TIMEOUT_MS);
+	while ((ret = dcp_iboot_poll_hpd(ib, again)) == -EAGAIN) {
+		msleep(DCP_IBOOT_HPD_POLL_MS);
+		again = true;
+	}
+	return ret;
 }
 
 static void dcp_iboot_av_work(struct work_struct *work)
@@ -706,6 +728,144 @@ static int dcp_iboot_start_ep(struct apple_dcp *dcp, u32 endpoint,
 	return dcp_iboot_wait_services(dcp, ep, expected);
 }
 
+/*
+ * The DPAV controller at 0x24 drives hotplug. The separate DCPAV sink
+ * service carries the HDR InfoFrame. A bare name needs a DP provider and
+ * unit in the service properties.
+ */
+static bool iboot_hdr_provider(const char *name, const char *class, s64 unit)
+{
+	return name && !strcmp(name, "dcpav-service-epic") && !unit && class &&
+	       (!strcmp(class, "DCPDP13Service") || !strcmp(class, "DCPDPService") ||
+		!strcmp(class, "DCPDP2XService"));
+}
+
+static void iboot_hdr_service_changed(struct apple_dcp *dcp)
+{
+	struct dcp_iboot *ib = READ_ONCE(dcp->iboot);
+
+	if (!ib || !READ_ONCE(ib->ready) || READ_ONCE(dcp->quiescing))
+		return;
+	/* The connector may already have been probed while the service opened. */
+	if (READ_ONCE(ib->hdr_active))
+		WRITE_ONCE(ib->hdr_notify, true);
+	else
+		WRITE_ONCE(ib->hdr_reprobe, true);
+	dcp_iboot_hpd_event(ib);
+}
+
+/*
+ * AFKv2 on T8152 announces the interface name itself, including the
+ * display index and unit. Admit only a complete external AV name before
+ * OPEN. In particular the same endpoint announces a dcpdp sibling.
+ */
+static int iboot_hdr_prepare(struct apple_epic_service *service, const char *name,
+			     const char *class, s64 unit)
+{
+	struct apple_dcp_afkep *ep = service->ep;
+	const char *id;
+
+	if (!ep->wire_v2 || !ep->dcp->hw.afk_announced_names ||
+	    ep->endpoint != DPAVSERV_ENDPOINT || !service->channel ||
+	    service->channel > U16_MAX || READ_ONCE(ep->dcp->quiescing) ||
+	    !name || !strstarts(name, "dispext"))
+		return -EOPNOTSUPP;
+
+	/* A full 31-character field may have lost a suffix in transit. */
+	id = name + strlen("dispext");
+	if (strlen(name) >= sizeof(service->ops->name) - 1 || !isdigit(*id) ||
+	    (*id == '0' && isdigit(id[1])))
+		return -EOPNOTSUPP;
+	while (isdigit(*id))
+		id++;
+	return strcmp(id, ":dcpav-service-epic:0") ? -EOPNOTSUPP : 0;
+}
+
+static void iboot_hdr_bind(struct apple_epic_service *service, const char *name,
+			   const char *class, s64 unit)
+{
+	struct apple_dcp *dcp = service->ep->dcp;
+
+	if (READ_ONCE(dcp->quiescing))
+		return;
+	dcp_hdr_service_bind(service);
+	if (READ_ONCE(dcp->hdr.service) == service)
+		iboot_hdr_service_changed(dcp);
+}
+
+static void iboot_hdr_service_init(struct apple_epic_service *service, s64 unit,
+				   const void *props, size_t size)
+{
+	struct apple_dcp *dcp = service->ep->dcp;
+	struct dcp_parse_ctx ctx;
+	const char *name, *class;
+
+	if (READ_ONCE(dcp->quiescing) || !service->channel || service->channel > U16_MAX ||
+	    !props || !size || parse(props, size, &ctx) ||
+	    parse_epic_service_init(&ctx, &name, &class, &unit, true, true))
+		return;
+
+	if (iboot_hdr_provider(name, class, unit))
+		iboot_hdr_bind(service, name, class, unit);
+	kfree(name);
+	kfree(class);
+}
+
+static void iboot_hdr_service_teardown(struct apple_epic_service *service)
+{
+	struct apple_dcp *dcp = service->ep->dcp;
+
+	/* AFK also calls teardown for rejected announcements and failed OPEN. */
+	if (READ_ONCE(dcp->hdr.service) != service)
+		return;
+	dcp_hdr_service_unbind(service);
+	if (!READ_ONCE(dcp->hdr.service))
+		iboot_hdr_service_changed(dcp);
+}
+
+static const struct apple_epic_service_ops iboot_hdr_announced_ops = {
+	.name = "dcpav-service-epic",
+	.reusable = true,
+	.singleton = true,
+	.optional = true,
+	.prepare = iboot_hdr_prepare,
+	.init = iboot_hdr_bind,
+	.teardown = iboot_hdr_service_teardown,
+};
+
+static const struct apple_epic_service_ops iboot_hdr_ops[] = {
+	{
+		.name = "dcpav-service-epic",
+		.reusable = true,
+		.init_props = iboot_hdr_service_init,
+		.teardown = iboot_hdr_service_teardown,
+	},
+	{},
+};
+
+static bool iboot_hdr_start(struct dcp_iboot *ib)
+{
+	struct apple_dcp *dcp = ib->dcp;
+	struct apple_dcp_afkep *ep;
+	int ret;
+
+	/* An adopted session can lack a map. Never synthesize this endpoint. */
+	if (!ib->disp.usbc || ib->disp.hdmi ||
+	    !apple_rtkit_has_endpoint(dcp->rtk, DPAVSERV_ENDPOINT))
+		return false;
+
+	ep = afk_init(dcp, DPAVSERV_ENDPOINT, iboot_hdr_ops);
+	if (IS_ERR(ep))
+		return false;
+	ep->unmatched_ops = &iboot_hdr_announced_ops;
+	/* The first reply may arrive during afk_start(). Publish the initialized ep. */
+	smp_store_release(&dcp->dcpavservep, ep);
+	ret = afk_start(ep);
+	if (ret)
+		dev_dbg(dcp->dev, "DP HDR endpoint unavailable: %d\n", ret);
+	return !ret;
+}
+
 /* The iBoot service is ready once its init callback has run. */
 static int dcp_iboot_start_iboot(struct apple_dcp *dcp)
 {
@@ -738,6 +898,9 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	dcp_cec_unregister(dcp);
 	av_audiosrv_quiesce(dcp);
 	afk_quiesce(dcp->avep);
+	afk_quiesce(dcp->dcpavservep);
+	if (dcp->hdr.service)
+		dcp_hdr_service_unbind(dcp->hdr.service);
 	afk_quiesce(dcp->ibootep);
 	afk_quiesce(dcp->dptx_controller_ep);
 	afk_quiesce(dcp->dptxep);
@@ -817,12 +980,15 @@ static int dcp_iboot_check_audio_dma_ready(struct apple_dcp *dcp)
  * post-probe autosuspend window lets dart-disp0-isoc's later runtime suspend
  * read registers from a powered-off block (synchronous external abort).
  */
-static bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp)
+bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp)
 {
 	struct device_node *ep, *audio, *dma, *dart_np;
 	struct platform_device *pdev;
 	bool busy = false;
 
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_audio_dma_busy, dcp);
+#endif
 	if (!dcp || !dcp->dev || !dcp->dev->of_node)
 		return false;
 
@@ -1004,6 +1170,8 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 		 ib->nr_cmodes);
 
 register_kms:
+	spin_lock_init(&dcp->hdr.lock);
+	ib->dp_hdr = iboot_hdr_start(ib);
 	ret = dcp_iboot_kms_init(ib);
 	if (ret)
 		return ret;
@@ -1043,9 +1211,22 @@ register_kms:
 }
 
 /*
- * A main DCP that iBoot left running without a display cannot power one, so
- * the DCPEXTs own all outputs. Keep it bound without a DRM device and adopt
- * its live RTKit session so deep sleep can stop it and drop its PSD votes.
+ * When iBoot lit nothing, it leaves the main DCP quiesced like the DCPEXTs.
+ * The loader reports a state only if it started that DCP. Without a report
+ * it has to be woken: until then it answers, but never completes SET_POWER.
+ */
+static bool dcp_iboot_main_untouched(struct apple_dcp *dcp)
+{
+	struct device_node *chosen __free(device_node) = of_find_node_by_path("/chosen");
+
+	return chosen && !of_property_present(chosen, "apple,dcp-rtkit-running") &&
+	       !dcp_iboot_check_wake(dcp);
+}
+
+/*
+ * A main DCP that the loader started, but left running without a display: the
+ * DCPEXTs own all outputs. Keep it bound without a DRM device and adopt its
+ * live RTKit session so deep sleep can stop it and drop its PSD votes.
  */
 static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 {
@@ -1057,7 +1238,6 @@ static int dcp_iboot_probe_dormant(struct apple_dcp *dcp)
 	u32 live = 0;
 	int ret;
 
-	dcp_iboot_drop_boot_fbs();
 	ret = of_property_read_u32(dev->of_node, "apple,afk-active-endpoints", &live);
 	if (ret || (live & ~GENMASK(15, 0)))
 		live = 0;
@@ -1209,7 +1389,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	struct t8152_display *disp;
 	struct dcp_iboot *ib;
 	u32 dp_source = 0;
-	bool main_dcp;
+	bool main_dcp, untouched = false;
 	u32 live;
 	int ret;
 
@@ -1225,17 +1405,21 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		return ret;
 
 	/*
-	 * A main DCP that the bootloader left without a display cannot power
-	 * one: its SET_POWER never completes, on HDMI or USB-C. It has one
-	 * when it drives HDMI or the bootloader's link on a USB-C port; none
-	 * when iBoot found no monitor on back-right, with HDMI alone too. Then
-	 * leave its outputs to the DCPEXTs, which start cold, and the shared
-	 * HDMI port with them. If the ports could not be read, bind as before.
+	 * The main DCP has a display when it drives HDMI or the bootloader's
+	 * link on a USB-C port; none when iBoot found no monitor on back-right,
+	 * with HDMI alone too. Without one, it is woken like a DCPEXT if nobody
+	 * started it. If the loader did, leave its outputs to the DCPEXTs, and
+	 * the shared HDMI port with them. If the ports could not be read, bind
+	 * as before.
 	 */
 	of_property_read_u32(dev->of_node, "apple,dp-source", &dp_source);
 	main_dcp = dev->of_node != hdmi_np && !dp_source;
-	if (main_dcp && source != 0 && boot_link == 0)
-		return dcp_iboot_probe_dormant(dcp);
+	if (main_dcp && source != 0 && boot_link == 0) {
+		dcp_iboot_drop_boot_fbs();
+		untouched = dcp_iboot_main_untouched(dcp);
+		if (!untouched)
+			return dcp_iboot_probe_dormant(dcp);
+	}
 
 	/*
 	 * The bootloader's AFK endpoint hand-off: without it there is no
@@ -1255,6 +1439,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	if (IS_ERR(ib))
 		return PTR_ERR(ib);
 	ib->dcp = dcp;
+	ib->untouched = untouched;
 	disp = &ib->disp;
 	disp->dcp = dcp;
 	disp->dev = dev;
@@ -1488,6 +1673,46 @@ IBOOT_S2R_TESTABLE int dcp_iboot_s2r_rtkit_return(struct apple_rtkit *rtk,
 	return apple_rtkit_sleep_return(rtk, ctrl);
 }
 
+static int dcp_iboot_s2idle_kms(struct dcp_iboot *ib, bool off)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dcp_iboot_s2idle_kms, ib, off);
+#endif
+	return off ? drm_mode_config_helper_suspend(&ib->drm) :
+		     drm_mode_config_helper_resume(&ib->drm);
+}
+
+/*
+ * s2idle: the DCP keeps running, but the link of a lit display does not
+ * survive, and nothing trains it again at the wake: HPD never changed. Turn
+ * the CRTC off as for DPMS and restore its state at the wake, which starts
+ * the PHY cold and trains the link. A failure must not keep the system awake.
+ */
+static void dcp_iboot_s2idle_suspend(struct dcp_iboot *ib)
+{
+	int ret;
+
+	if (!READ_ONCE(ib->ready) || ib->s2idle_off)
+		return;
+	ret = dcp_iboot_s2idle_kms(ib, true);
+	if (ret)
+		dev_warn(ib->dcp->dev, "s2idle: display not turned off: %d\n", ret);
+	else
+		ib->s2idle_off = true;
+}
+
+static void dcp_iboot_s2idle_resume(struct dcp_iboot *ib)
+{
+	int ret;
+
+	if (!ib->s2idle_off)
+		return;
+	ib->s2idle_off = false;
+	ret = dcp_iboot_s2idle_kms(ib, false);
+	if (ret)
+		dev_err(ib->dcp->dev, "s2idle: display not restored: %d\n", ret);
+}
+
 int dcp_iboot_suspend(struct apple_dcp *dcp)
 {
 	struct dcp_iboot *ib = dcp->iboot;
@@ -1556,6 +1781,8 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 
 	if (!dcp_iboot_s2r_suspend_via_firmware() || !ib || !ib->coproc ||
 	    IS_ERR_OR_NULL(dcp->rtk)) {
+		if (ib && !dcp_iboot_s2r_suspend_via_firmware())
+			dcp_iboot_s2idle_suspend(ib);
 		dcp->sleep_fw_runs = true;
 		return 0;
 	}
@@ -1592,6 +1819,7 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 			ib->powered = false;
 	}
 	ib->mode_set = false;
+	ib->dp_release_pending = false;
 	if (disp->phy && disp->phy->deactivate)
 		disp->phy->deactivate(disp);
 	/*
@@ -1643,6 +1871,8 @@ int dcp_iboot_resume(struct apple_dcp *dcp)
 	struct dcp_iboot *ib = dcp->iboot;
 	int ret;
 
+	if (ib)
+		dcp_iboot_s2idle_resume(ib);
 	if (!ib || !ib->s2r_stopped)
 		return 0;
 
@@ -1887,10 +2117,153 @@ static void iomfb_iboot_suspend_cancels_late_av_work_test(struct kunit *test)
 		cancel_delayed_work_sync(&ib->av_work);
 }
 
+static void iboot_hdr_announcement_test(struct kunit *test)
+{
+	static const char * const reject[] = {
+		NULL, "dispext0:dcpdp-service-epic:0", "dispext0:dcpav-service-epic:1",
+		"dispext0:dcpav-service-epic", "dispext0:dcpav-service-epic:0x",
+		"disp0:dcpav-service-epic:0", "dispext:dcpav-service-epic:0",
+		"dispext01:dcpav-service-epic:0", "dispext-1:dcpav-service-epic:0",
+		"dispext123:dcpav-service-epic:0", "dcpav-service-epic",
+	};
+	const char *av = "dispext0:dcpav-service-epic:0";
+	const struct apple_epic_service_ops *ops = &iboot_hdr_announced_ops;
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_epic_service *a, *b;
+
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	afk_ep_init_state(ep);
+	spin_lock_init(&dcp->hdr.lock);
+	ep->dcp = dcp;
+	ep->endpoint = DPAVSERV_ENDPOINT;
+	ep->wire_v2 = true;
+	dcp->hw.afk_announced_names = true;
+	a = &ep->services[0];
+	b = &ep->services[1];
+
+	KUNIT_ASSERT_TRUE(test, afk_service_reinit(a, ep, ops, 1));
+	KUNIT_ASSERT_EQ(test, ops->prepare(a, av, NULL, -1), 0);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, NULL);
+	afk_service_publish(a);
+	ops->init(a, av, NULL, -1);
+	KUNIT_ASSERT_PTR_EQ(test, dcp->hdr.service, a);
+
+	/* A rejected sibling cannot supersede or unbind a working service. */
+	for (int i = 0; i < ARRAY_SIZE(reject); i++) {
+		KUNIT_ASSERT_TRUE(test, afk_service_reinit(b, ep, ops, 3));
+		KUNIT_EXPECT_EQ(test, ops->prepare(b, reject[i], NULL, -1), -EOPNOTSUPP);
+		afk_service_discard(b);
+		KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, a);
+	}
+	KUNIT_ASSERT_TRUE(test, afk_service_reinit(b, ep, ops, 5));
+	ep->endpoint = DPAV_CTRL_ENDPOINT;
+	KUNIT_EXPECT_EQ(test, ops->prepare(b, av, NULL, -1), -EOPNOTSUPP);
+	ep->endpoint = DPAVSERV_ENDPOINT;
+	dcp->hw.afk_announced_names = false;
+	KUNIT_EXPECT_EQ(test, ops->prepare(b, av, NULL, -1), -EOPNOTSUPP);
+	dcp->hw.afk_announced_names = true;
+	KUNIT_EXPECT_EQ(test, ops->prepare(b, "dispext1:dcpav-service-epic:0", NULL, -1), 0);
+	KUNIT_ASSERT_EQ(test, ops->prepare(b, av, NULL, -1), 0);
+	KUNIT_ASSERT_TRUE(test, afk_service_supersede(a, ops, 5));
+	afk_service_publish(b);
+	ops->init(b, av, NULL, -1);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, b);
+	KUNIT_EXPECT_EQ(test, a->users, 0U);
+	ops->teardown(a);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, b);
+	ops->teardown(b);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->hdr.service, NULL);
+	KUNIT_EXPECT_EQ(test, b->users, 0U);
+}
+
+static void iboot_hdr_provider_test(struct kunit *test)
+{
+	const char *name = "dcpav-service-epic";
+
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_provider(name, "DCPDP13Service", 0));
+	KUNIT_EXPECT_TRUE(test, iboot_hdr_provider(name, "DCPDPService", 0));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_provider(name, "DCPDPService", 1));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_provider(name, "AppleDCPPS190", 0));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_provider(name, NULL, 0));
+	KUNIT_EXPECT_FALSE(test, iboot_hdr_provider("dcpav-video-interface",
+						    "DCPDPService", 0));
+}
+
+static unsigned int iomfb_iboot_s2idle_offs, iomfb_iboot_s2idle_ons;
+static int iomfb_iboot_s2idle_ret;
+
+static bool iomfb_iboot_s2r_not_via_fw_stub(void)
+{
+	return false;
+}
+
+static int iomfb_iboot_s2idle_kms_stub(struct dcp_iboot *ib, bool off)
+{
+	if (off)
+		iomfb_iboot_s2idle_offs++;
+	else
+		iomfb_iboot_s2idle_ons++;
+	return iomfb_iboot_s2idle_ret;
+}
+
+/*
+ * A sleep without the firmware turns the display off and restores it once at
+ * the wake; a resume without such a suspend leaves it alone.
+ */
+static void iomfb_iboot_s2idle_restores_display_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "iomfb-iboot-s2idle");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+
+	dcp->dev = dev;
+	dcp->iboot = ib;
+	ib->dcp = dcp;
+	iomfb_iboot_s2idle_offs = 0;
+	iomfb_iboot_s2idle_ons = 0;
+	iomfb_iboot_s2idle_ret = 0;
+	kunit_activate_static_stub(test, dcp_iboot_s2r_suspend_via_firmware,
+				   iomfb_iboot_s2r_not_via_fw_stub);
+	kunit_activate_static_stub(test, dcp_iboot_s2idle_kms,
+				   iomfb_iboot_s2idle_kms_stub);
+
+	/* No DRM device registered: nothing to turn off. */
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_offs, 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 0U);
+
+	WRITE_ONCE(ib->ready, true);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_offs, 1U);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->sleep_fw_runs);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 1U);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 1U);
+
+	/* A display that cannot be turned off neither blocks the sleep nor is restored. */
+	iomfb_iboot_s2idle_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, dcp_iboot_suspend(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_offs, 2U);
+	KUNIT_EXPECT_EQ(test, dcp_iboot_resume(dcp), 0);
+	KUNIT_EXPECT_EQ(test, iomfb_iboot_s2idle_ons, 1U);
+}
+
 static struct kunit_case iomfb_iboot_test_cases[] = {
+	KUNIT_CASE(iboot_hdr_provider_test),
+	KUNIT_CASE(iboot_hdr_announcement_test),
 	KUNIT_CASE(iomfb_iboot_detach_drains_and_disables_av_work_test),
 	KUNIT_CASE(iomfb_iboot_dpav_init_skips_when_quiescing_test),
 	KUNIT_CASE(iomfb_iboot_suspend_cancels_late_av_work_test),
+	KUNIT_CASE(iomfb_iboot_s2idle_restores_display_test),
 	{}
 };
 

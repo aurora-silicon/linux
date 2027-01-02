@@ -2,6 +2,8 @@
 #ifndef __ANE_H16_PENDING_H__
 #define __ANE_H16_PENDING_H__
 
+#include <asm/barrier.h>
+#include <linux/compiler.h>
 #include <linux/jiffies.h>
 
 #include "ane_h16_execute.h"
@@ -46,7 +48,7 @@ ane_h16_pending_insert(struct ane_h16_pending_table *table,
 		request->key.uuid = ++table->next_uuid;
 		request->status = -EINPROGRESS;
 		request->terminal = false;
-		request->active = true;
+		WRITE_ONCE(request->active, true);
 		table->slots[i] = request;
 		return 0;
 	}
@@ -63,7 +65,8 @@ ane_h16_pending_remove(struct ane_h16_pending_table *table,
 	for (i = 0; i < ANE_H16_PENDING_MAX; i++)
 		if (table->slots[i] == request)
 			table->slots[i] = NULL;
-	request->active = false;
+	/* Pairs with ane_fw_request_active() in unlocked pause waiters. */
+	smp_store_release(&request->active, false);
 }
 
 /* A session fault fails every waiter and pins all DMA backing until reset. */
@@ -79,9 +82,10 @@ ane_h16_pending_fail_all(struct ane_h16_pending_table *table, int status)
 
 		if (!request)
 			continue;
-		request->status = status;
-		request->active = false;
 		table->slots[i] = NULL;
+		request->status = status;
+		/* Pairs with ane_fw_request_active() in unlocked pause waiters. */
+		smp_store_release(&request->active, false);
 	}
 }
 
@@ -90,8 +94,10 @@ static inline void
 ane_h16_pending_abort(struct ane_h16_pending_table *table,
 		      struct ane_h16_pending *request, int status)
 {
-	ane_h16_pending_fail_all(table, status);
 	request->status = status;
+	ane_h16_pending_fail_all(table, status);
+	/* Pairs with ane_fw_request_active() if request was already unlisted. */
+	smp_store_release(&request->active, false);
 }
 
 static inline int
@@ -127,9 +133,9 @@ ane_h16_pending_event(struct ane_h16_pending_table *table, const void *bytes,
 	}
 	if (ret == ANE_H16_EVENT_PROGRESS)
 		return ret;
-	ane_h16_pending_remove(table, request);
 	request->terminal = true;
 	request->status = ret == ANE_H16_EVENT_COMPLETE ? 0 : -EIO;
+	ane_h16_pending_remove(table, request);
 	if (request->status)
 		ane_h16_pending_fail_all(table, request->status);
 	return ret;

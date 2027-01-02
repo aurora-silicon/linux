@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The M5 Max GPU's (G17C) operating points, which the loader fills from the ADT: for the J714c and
- * J716c (t6050-gpu-g17c.dtsi) and the J775c (t6050-j775c.dts). The J775c boots with an older
+ * The M5 Max GPU's (G17C) operating points, which the loader fills from the ADT: for the J714c,
+ * J716c and J775c, through t6050-gpu-g17c.dtsi. The J775c boots with an older
  * installed loader, and a change made here for the other two also reaches that Mac.
  */
 

@@ -73,6 +73,8 @@
 #define SPEAKER_MAGIC_VALUE (s32)0xdec1be15
 /* Primary, Secondary and Speaker Sense */
 #define MACAUDIO_NUM_FE_LINKS	3
+/* Minimum period size in frames for Speaker Sense capture */
+#define MACAUDIO_SENSE_MIN_PERIOD_FRAMES	512
 /* The "Speaker Volume Unlock" lease, in milliseconds */
 #define SPEAKER_LOCK_TIMEOUT 250
 /*
@@ -186,14 +188,6 @@ struct macaudio_platform_cfg {
 	bool tweeter_hpf_granted;
 	/* The speaker links' DAI format, if not dai_fmt */
 	unsigned int spk_dai_fmt;
-	/*
-	 * Policy, not a hardware fact: a ceiling on each amp's level from the
-	 * ADT, for a machine whose speaker-config rows have not been read on
-	 * real hardware yet. The amp then runs at the lower of its row and
-	 * this value, never above the gain the driver gave it before. Zero:
-	 * no ceiling, the ADT row alone.
-	 */
-	int gain_policy_max;
 	/*
 	 * The speakers can only be fed from the secondary front-end: each
 	 * front-end owns the DMA channel of one serializer (AOP-fed models).
@@ -477,10 +471,6 @@ struct macaudio_snd_data {
 	bool speaker_lock_failed;
 	struct work_struct lock_fail_work;
 };
-
-static int please_blow_up_my_speakers;
-module_param(please_blow_up_my_speakers, int, 0644);
-MODULE_PARM_DESC(please_blow_up_my_speakers, "Deprecated: cannot bypass speaker admission or protection");
 
 /* "Speaker Protection" owns the speakers, not "Speaker Volume Unlock" */
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma)
@@ -3009,16 +2999,6 @@ static int macaudio_tas5770_level(struct device_node *amp)
 }
 
 /*
- * The amp level after the machine's policy ceiling (gain_policy_max), if it
- * has one. Errors and levels at or below the ceiling pass through.
- */
-static int macaudio_amp_level_policy(const struct macaudio_platform_cfg *cfg, int level)
-{
-	return cfg->gain_policy_max && level > cfg->gain_policy_max ?
-		cfg->gain_policy_max : level;
-}
-
-/*
  * A fixed ceiling holds only at the amp level it was computed for.
  */
 static bool macaudio_amp_level_allowed(const struct macaudio_platform_cfg *cfg, int level)
@@ -3090,11 +3070,6 @@ static int macaudio_limit_amp_levels(struct snd_soc_card *card)
 		level = tas ? macaudio_tas5770_level(np) : macaudio_sn012776_level(np);
 		if (level < 0)
 			return dev_err_probe(card->dev, level, "%pOF: no amp level\n", np);
-		if (macaudio_amp_level_policy(ma->cfg, level) != level) {
-			dev_info(card->dev, "%pOF: amp level %d from the ADT, held at the policy ceiling %d\n",
-				 np, level, ma->cfg->gain_policy_max);
-			level = ma->cfg->gain_policy_max;
-		}
 		snprintf(name, sizeof(name), "%s%sAmp Gain Volume",
 			 component->name_prefix ?: "",
 			 component->name_prefix ? " " : "");
@@ -3636,6 +3611,24 @@ static int macaudio_fe_startup(struct snd_pcm_substream *substream)
 		 * so do not time out.
 		 */
 		substream->wait_time = MAX_SCHEDULE_TIMEOUT;
+
+		/*
+		 * Userspace daemons such as speakersafetyd leave period_size
+		 * unconstrained while negotiating the lowest rate (8 kHz) on
+		 * a stream clocked by the speaker back-end (48 kHz+). Without
+		 * a floor, ALSA picks tiny periods (e.g. 48 frames, 1000 Hz
+		 * ADMAC IRQs at 48 kHz). A 512-frame floor matches the v2
+		 * speaker protection quantum, divides speakersafetyd's
+		 * 4096-frame reads evenly, and stays within 64 KiB DMA
+		 * segments even at 16 channels S32_LE.
+		 */
+		ret = snd_pcm_hw_constraint_minmax(substream->runtime,
+						   SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
+						   MACAUDIO_SENSE_MIN_PERIOD_FRAMES,
+						   UINT_MAX);
+		if (ret < 0)
+			return ret;
+
 		return 0;
 	}
 
@@ -5048,15 +5041,8 @@ static struct macaudio_platform_cfg macaudio_j274_cfg = {
 	true,	AMP_TAS5770,	SPKR_1W,	false,	-20,
 };
 
-/*
- * gain_policy_max 15 is the cap this driver gave the J293 before the gains
- * came from the ADT, not a value read from the Mac. Nobody has read a
- * J293's four speaker-config rows on hardware yet, so no J293 amp runs above
- * its old gain. Drop it once a J293 owner has posted the rows.
- */
 static struct macaudio_platform_cfg macaudio_j293_cfg = {
 	true,	AMP_TAS5770,	SPKR_2W,	true,	-20,
-	.gain_policy_max = 15,
 };
 
 static struct macaudio_platform_cfg macaudio_j313_cfg = {
@@ -5737,6 +5723,7 @@ MODULE_LICENSE("GPL");
 #include "macaudio-pm-volumes-test.h"
 #include "macaudio-vlimit-test.h"
 #include "macaudio-iface-test.h"
+#include "macaudio-sense-period-test.h"
 #if IS_ENABLED(CONFIG_OF_OVERLAY)
 #include "macaudio-amp-level-test.h"
 #include "macaudio-of-refcount-test.h"

@@ -20,6 +20,7 @@
 #include <linux/debugfs.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -27,6 +28,7 @@
 #include <linux/unaligned.h>
 
 #include <drm/display/drm_dp.h>
+#include <drm/drm_drv.h>
 
 #include "afk.h"
 #include "connector.h"
@@ -82,6 +84,28 @@ static struct apple_epic_service *dcp_panel_dp_device_get(struct apple_dcp *dcp)
 	return NULL;
 }
 
+static int dcp_panel_dp_ep_start(struct apple_dcp_afkep *ep)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_panel_dp_ep_start, ep);
+	return afk_start(ep);
+}
+
+static int dcp_panel_dp_ep_activate(struct apple_dcp *dcp,
+				    struct apple_dcp_afkep *ep)
+{
+	int ret;
+
+	ep->match_epic_name = true;
+	ep->inline_v2 = true;
+	ep->v27_closed_teardown = true;
+	ret = dcp_panel_dp_ep_start(ep);
+	if (ret) {
+		cmpxchg(&dcp->sleep_v27_ep[AV_ENDPOINT - 0x20], ep, NULL);
+		afk_quiesce(ep);
+	}
+	return ret;
+}
+
 /*
  * Firmware 27 announces the panel's DP device on AV_ENDPOINT. Once started, the
  * endpoint is one the display's sleep closes and opens like the others
@@ -108,10 +132,7 @@ static int dcp_panel_dp_device_start(struct apple_dcp *dcp)
 	ep = afk_init(dcp, AV_ENDPOINT, dcp_panel_dp_device_ops);
 	if (IS_ERR(ep))
 		return PTR_ERR(ep);
-	ep->match_epic_name = true;
-	ep->inline_v2 = true;
-	ep->v27_closed_teardown = true;
-	return afk_start(ep);
+	return dcp_panel_dp_ep_activate(dcp, ep);
 }
 
 /* The panel's service, opened by the first reader. */
@@ -132,8 +153,11 @@ static struct apple_epic_service *dcp_panel_dp_device_open(struct apple_dcp *dcp
 
 int dcp_dpcd_reply(const void *body, size_t received, u32 addr, void *buf, size_t len)
 {
-	int ret = dcp_hdcp_reg_read_check(body, received, addr, len);
+	int ret;
 
+	if (!body || !buf)
+		return -EINVAL;
+	ret = dcp_hdcp_reg_read_check(body, received, addr, len);
 	if (ret)
 		return ret;
 	if (get_unaligned_le32(body + DCP_DPCD_STATUS_OFFSET))
@@ -146,14 +170,18 @@ int dcp_dpcd_read(struct apple_dcp *dcp, u32 addr, void *buf, size_t len)
 {
 	void *body __free(kfree) = NULL;
 	struct apple_epic_service *service;
-	size_t received = 0;
+	size_t alloc_len, received = 0;
 	int n, ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_dpcd_read, dcp, addr, buf, len);
-	body = kzalloc(DCP_HDCP_REG_ARGS_LEN + len, GFP_KERNEL);
+	if (!dcp || !buf ||
+	    check_add_overflow((size_t)DCP_HDCP_REG_ARGS_LEN, len, &alloc_len) ||
+	    !dcp_hdcp_reg_len_ok(len))
+		return -EINVAL;
+	body = kzalloc(alloc_len, GFP_KERNEL);
 	if (!body)
 		return -ENOMEM;
-	n = dcp_hdcp_reg_read_encode(body, DCP_HDCP_REG_ARGS_LEN + len, addr, len,
+	n = dcp_hdcp_reg_read_encode(body, alloc_len, addr, len,
 				     DCP_HDCP_REG_TIMEOUT_MS);
 	if (n < 0)
 		return n;
@@ -229,10 +257,32 @@ int dcp_dp_link_report(struct seq_file *m, struct apple_dcp *dcp)
 static int dp_link_show(struct seq_file *m, void *v)
 {
 	struct apple_connector *connector = m->private;
-	struct platform_device *pdev = READ_ONCE(connector->dcp);
-	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+	struct drm_device *drm = connector->base.dev;
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	int idx, ret;
 
-	return dcp ? dcp_dp_link_report(m, dcp) : -ENODEV;
+	if (!drm || !drm_dev_enter(drm, &idx))
+		return -ENODEV;
+
+	pdev = READ_ONCE(connector->dcp);
+	if (!pdev) {
+		ret = -ENODEV;
+		goto out_exit;
+	}
+	get_device(&pdev->dev);
+	dcp = platform_get_drvdata(pdev);
+	if (!dcp || READ_ONCE(dcp->quiescing)) {
+		ret = -ENODEV;
+		goto out_put;
+	}
+	ret = dcp_dp_link_report(m, dcp);
+
+out_put:
+	put_device(&pdev->dev);
+out_exit:
+	drm_dev_exit(idx);
+	return ret;
 }
 DEFINE_SHOW_ATTRIBUTE(dp_link);
 
