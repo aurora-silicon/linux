@@ -261,6 +261,18 @@
 	label = "USB-C Left Rear";
 };
 
+/*
+ * J604 Type-C controllers are DWC_usb31 cores; allow SuperSpeed Plus
+ * (USB 3.2 Gen 2, 10 Gb/s) instead of forcing Gen 1.
+ */
+&dwc3_0 {
+	maximum-speed = "super-speed-plus";
+};
+
+&dwc3_1 {
+	maximum-speed = "super-speed-plus";
+};
+
 /* hpm3 is ATC3's port controller. The MagSafe port's, hpm5, is in t8132-laptop.dtsi. */
 &nub_spmi_a1 {
 	status = "okay";
@@ -335,7 +347,7 @@
 };
 
 &dwc3_3 {
-	maximum-speed = "super-speed";
+	maximum-speed = "super-speed-plus";
 	phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
 	status = "okay";
