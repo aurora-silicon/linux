@@ -225,6 +225,45 @@ impl Firmware {
         self.stage_a.lock().holds_genpd_noirq_for(via_fw, prep)
     }
 
+    /// Lowers the domain of a parked GPU (after a dark wake or a refused sleep) for the sleep that
+    /// follows it.
+    pub(crate) fn stage_a_suspend_noirq(&self) -> Result {
+        // Tier 3 firmware already idled this domain before the first commit.
+        if self.spec.is_tier3()
+            || !self.stage_a.lock().begin_relower(shim::pm_suspend_via_firmware())
+        {
+            return Ok(());
+        }
+        let res = shim::sleep_power_lower(self.raw_dev, crate::sleep::policy_flags(self.spec));
+        if res.is_err() {
+            // The PM core doesn't call `.resume_noirq` for a device that failed here.
+            // `.complete` restarts the GPU.
+            let _ = self.stage_a_undo_relower(false);
+        }
+        res
+    }
+
+    /// Raises that domain again if the sleep was refused, before the PMP is told to serve the GPU:
+    /// its firmware crashes on a request for a GPU without power.
+    pub(crate) fn stage_a_resume_noirq(&self) -> Result {
+        self.stage_a_undo_relower(shim::pm_resume_via_firmware())
+    }
+
+    fn stage_a_undo_relower(&self, resumed_via_firmware: bool) -> Result {
+        if !self.stage_a.lock().end_relower(resumed_via_firmware) {
+            return Ok(());
+        }
+        let res = shim::sleep_power_raise(
+            self.raw_dev,
+            self.stage_a_saved_ps.load(Ordering::Acquire),
+            crate::sleep::policy_flags(self.spec),
+        );
+        if let (Err(e), Some(dev)) = (res, self.dev()) {
+            dev_err!(dev, "GPU power not back after a refused sleep: {:?}\n", e);
+        }
+        res
+    }
+
     fn sleep_peer(&self, role: crate::sleep::Asc) -> shim::SleepPeer {
         let (rtk, mbox) = match role {
             crate::sleep::Asc::Gfx => (&self.rtk_pri, self.mbox_pri),
@@ -801,17 +840,8 @@ impl Firmware {
                 Ok(())
             }
             crate::sleep::PrepareAction::KeepParked => {
-                // Firmware already idled this domain before the first commit.
-                if !self.spec.is_tier3() {
-                    let res = shim::sleep_power_lower(
-                        self.raw_dev, crate::sleep::policy_flags(self.spec),
-                    );
-                    if res.is_err() {
-                        self.stage_a.lock().park_failed();
-                        self.fail_stop("Stage A dark-wake re-sleep power lower failed");
-                        return res;
-                    }
-                }
+                // Register the stopped GPU now. Lower GFX in .suspend_noirq,
+                // after the PMP has dropped its request.
                 if self.spec.sleep_stop == crate::chip::SleepStop::Commit {
                     let commit = shim::sleep_commit_prepare_quiesced(
                         self.raw_dev, crate::sleep::policy_flags(self.spec),

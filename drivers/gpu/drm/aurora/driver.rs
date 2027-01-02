@@ -275,15 +275,28 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
 /// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
 unsafe extern "C" fn sleep_suspend_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
     // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
-    let hold_fw = unsafe { bound_fw(dev) }.is_some_and(|fw| fw.stage_a_holds_genpd_noirq());
-    crate::shim::sleep_pd_suspend_noirq_hold(dev, hold_fw)
+    let fw = unsafe { bound_fw(dev) };
+    let hold_fw = fw.is_some_and(|fw| fw.stage_a_holds_genpd_noirq());
+    let ret = crate::shim::sleep_pd_suspend_noirq_hold(dev, hold_fw);
+    match fw {
+        Some(fw) if ret == 0 => {
+            kernel::error::from_result(|| fw.stage_a_suspend_noirq().map(|()| 0))
+        }
+        _ => ret,
+    }
 }
 
 /// # Safety
 ///
 /// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
 unsafe extern "C" fn sleep_resume_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
-    crate::shim::sleep_pd_resume_noirq_release(dev)
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    let raised = unsafe { bound_fw(dev) }.map_or(Ok(()), |fw| fw.stage_a_resume_noirq());
+    let ret = crate::shim::sleep_pd_resume_noirq_release(dev);
+    if ret != 0 {
+        return ret;
+    }
+    kernel::error::from_result(|| raised.map(|()| 0))
 }
 
 /// # Safety
