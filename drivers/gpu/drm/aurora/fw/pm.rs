@@ -1287,9 +1287,12 @@ impl Firmware {
         if !*busy && self.is_healthy() {
             *busy = true;
             #[cfg(CONFIG_APPLE_PMP_REPORT)]
-            // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
-            // uses `spin_lock_irqsave` and is callable in any non-NMI context.
-            unsafe { bindings::apple_pmp_floor_gpu_activity(true); }
+            // SAFETY: serialized under `pmp_floor_busy`; both helpers take only
+            // `spin_lock_irqsave` and are callable in any non-NMI context.
+            unsafe {
+                bindings::apple_pmp_floor_gpu_activity(true);
+                bindings::apple_pmp_agx_activity_begin();
+            }
         }
     }
 
@@ -1299,9 +1302,12 @@ impl Firmware {
         if *busy && !self.any_work_in_flight() {
             *busy = false;
             #[cfg(CONFIG_APPLE_PMP_REPORT)]
-            // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
-            // uses `spin_lock_irqsave` and is callable in any non-NMI context.
-            unsafe { bindings::apple_pmp_floor_gpu_activity(false); }
+            // SAFETY: serialized under `pmp_floor_busy`; both helpers take only
+            // `spin_lock_irqsave` and are callable in any non-NMI context.
+            unsafe {
+                bindings::apple_pmp_floor_gpu_activity(false);
+                bindings::apple_pmp_agx_activity_end();
+            }
         }
     }
 
@@ -1310,9 +1316,12 @@ impl Firmware {
         if *busy {
             *busy = false;
             #[cfg(CONFIG_APPLE_PMP_REPORT)]
-            // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
-            // uses `spin_lock_irqsave` and is callable in any non-NMI context.
-            unsafe { bindings::apple_pmp_floor_gpu_activity(false); }
+            // SAFETY: serialized under `pmp_floor_busy`; both helpers take only
+            // `spin_lock_irqsave` and are callable in any non-NMI context.
+            unsafe {
+                bindings::apple_pmp_floor_gpu_activity(false);
+                bindings::apple_pmp_agx_activity_end();
+            }
         }
     }
 

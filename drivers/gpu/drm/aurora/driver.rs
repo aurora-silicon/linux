@@ -158,6 +158,9 @@ impl Drop for AuroraPlatformData<'_> {
         self.fw.set_cooling_ctx(core::ptr::null_mut());
         self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
+        #[cfg(CONFIG_APPLE_PMP_REPORT)]
+        // SAFETY: process context on unbind after `fw.shutdown()` has cleared in-flight work.
+        unsafe { bindings::apple_pmp_agx_activity_release(); }
     }
 }
 
@@ -929,6 +932,10 @@ impl platform::Driver for AuroraPlatformDriver {
 
             /* Stage 5: Register DRM device */
             let reg_ledger = ledger.clone();
+            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+            // SAFETY: Resume in process context before registration exposes the render node.
+            // Registration failure and normal unbind both release the vote after shutdown.
+            unsafe { bindings::apple_pmp_agx_activity_resume(); }
             let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, Pin<KBox<drm::Registration<'bound, AuroraDrmDriver>>>)> {
                 let drm_unreg = drm::UnregisteredDevice::<AuroraDrmDriver>::new(pdev, Ok(()))?;
                 crate::shim::huge_mnt_create(drm_unreg.as_raw());
@@ -960,6 +967,9 @@ impl platform::Driver for AuroraPlatformDriver {
                     fw.set_cooling_ctx(core::ptr::null_mut());
                     fw.set_clpc_ctx(None);
                     fw.shutdown();
+                    #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                    // SAFETY: Probe failed and shutdown has drained in-flight work.
+                    unsafe { bindings::apple_pmp_agx_activity_release(); }
                     return Err(e);
                 }
             };
