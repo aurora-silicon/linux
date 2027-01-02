@@ -1495,12 +1495,6 @@ struct apple_dcp {
 	atomic_t v13_color_reset_gen;
 	atomic_t v13_color_retry_gen;
 	/*
-	 * Firmware 27.2 acked colour manager mode 0 after this PQ mode set on
-	 * an unpaired external display (dcp_v27_set_cm_mode()); every mode
-	 * set, power off and sleep clears it.
-	 */
-	bool pq_cm_mode0;
-	/*
 	 * The panel's layer 0 was checked for an inherited colour curve this
 	 * firmware session (dcp_panel_clear_layer0_curve()); firmware start,
 	 * power off and sleep clear it.
