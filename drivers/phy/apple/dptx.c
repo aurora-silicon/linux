@@ -1597,6 +1597,17 @@ static const struct of_device_id dptx_phy_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dptx_phy_match);
 
+static void dptx_phy_t8152_reset_state(struct apple_dptx_phy *phy)
+{
+	if (phy->hw.type != DPTX_PHY_T8152)
+		return;
+
+	mutex_lock(&phy->lock);
+	phy->active = false;
+	phy->rate = 0;
+	mutex_unlock(&phy->lock);
+}
+
 static int dptx_phy_suspend(struct device *dev)
 {
 	struct apple_dptx_phy *phy = dev_get_drvdata(dev);
@@ -1606,12 +1617,8 @@ static int dptx_phy_suspend(struct device *dev)
 	 * PLL, and impedance calibration. Clear ->active and ->rate so the
 	 * first post-wake activate runs the full cold bring-up sequence.
 	 */
-	if (phy->hw.type == DPTX_PHY_T8152 && pm_suspend_via_firmware()) {
-		mutex_lock(&phy->lock);
-		phy->active = false;
-		phy->rate = 0;
-		mutex_unlock(&phy->lock);
-	}
+	if (pm_suspend_via_firmware())
+		dptx_phy_t8152_reset_state(phy);
 
 	return 0;
 }
@@ -1620,18 +1627,34 @@ static int dptx_phy_resume(struct device *dev)
 {
 	struct apple_dptx_phy *phy = dev_get_drvdata(dev);
 
-	if (phy->hw.type == DPTX_PHY_T8152 && pm_resume_via_firmware()) {
-		mutex_lock(&phy->lock);
-		phy->active = false;
-		phy->rate = 0;
-		mutex_unlock(&phy->lock);
-	}
+	if (pm_resume_via_firmware())
+		dptx_phy_t8152_reset_state(phy);
 
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(dptx_phy_pm_ops, dptx_phy_suspend,
-				dptx_phy_resume);
+static int dptx_phy_restore(struct device *dev)
+{
+	struct apple_dptx_phy *phy = dev_get_drvdata(dev);
+
+	/*
+	 * A kernel restored from a hibernation image runs after a cold boot
+	 * that may have left the T8152 lpdptx PHY gated or uncalibrated while
+	 * the saved image still records ->active from before freeze. Always
+	 * clear ->active and ->rate so the first post-restore activate runs
+	 * the full cold bring-up sequence.
+	 */
+	dptx_phy_t8152_reset_state(phy);
+
+	return 0;
+}
+
+static const struct dev_pm_ops dptx_phy_pm_ops = {
+	.suspend = pm_sleep_ptr(dptx_phy_suspend),
+	.resume = pm_sleep_ptr(dptx_phy_resume),
+	.poweroff = pm_sleep_ptr(dptx_phy_suspend),
+	.restore = pm_sleep_ptr(dptx_phy_restore),
+};
 
 static struct platform_driver dptx_phy_driver = {
 	.driver = {
@@ -2073,6 +2096,70 @@ static void dptx_phy_t6050_reuse_test(struct kunit *test)
 }
 #endif
 
+static void dptx_phy_t8152_restore_resets_state_test(struct kunit *test)
+{
+	struct dptx_test_fixture *fx, *t6050;
+	u32 *ps_reg, *psd_regs;
+
+	if (IS_ENABLED(CONFIG_UML) && IS_ENABLED(CONFIG_INDIRECT_IOMEM))
+		kunit_skip(test, "the register fixture needs direct access to RAM");
+
+	fx = dptx_test_setup_phy(test, "apple-dptx-t8152-pm", DPTX_PHY_T8152);
+	ps_reg = kunit_kzalloc(test, sizeof(*ps_reg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ps_reg);
+	psd_regs = kunit_kzalloc(test, 0xc0, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, psd_regs);
+
+	*ps_reg = T8152_PS_TARGET | T8152_PS_ACTUAL;
+	fx->phy_priv.regs.ps = (__force void __iomem *)ps_reg;
+	fx->phy_priv.regs.psd = (__force void __iomem *)psd_regs;
+	fx->phy_priv.source_select = 2;
+	fx->phy_priv.active = true;
+	fx->phy_priv.rate = 5400;
+	dev_set_drvdata(fx->phy_priv.dev, &fx->phy_priv);
+
+	/* Snapshot freeze/thaw must not disturb the live link. */
+	KUNIT_EXPECT_NULL(test, dptx_phy_pm_ops.freeze);
+	KUNIT_EXPECT_NULL(test, dptx_phy_pm_ops.thaw);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_PTR_EQ(test, dptx_phy_pm_ops.restore,
+				    &dptx_phy_restore);
+
+	/* Non-firmware suspend/resume keeps the live T8152 state intact. */
+	KUNIT_ASSERT_EQ(test, dptx_phy_suspend(fx->phy_priv.dev), 0);
+	KUNIT_ASSERT_EQ(test, dptx_phy_resume(fx->phy_priv.dev), 0);
+	KUNIT_EXPECT_TRUE(test, fx->phy_priv.active);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.rate, 5400U);
+
+	/* While active, set_mode(DP) returns early without reprogramming. */
+	KUNIT_ASSERT_EQ(test, dptx_phy_set_mode(&fx->phy, PHY_MODE_DP, 0), 0);
+	KUNIT_EXPECT_EQ(test, fx->core_regs[0x48 / 4], 0U);
+
+	/*
+	 * Hibernation restore runs without pm_resume_via_firmware(); it must
+	 * still clear ->active and ->rate so the next activate runs cold init.
+	 */
+	KUNIT_ASSERT_EQ(test, dptx_phy_restore(fx->phy_priv.dev), 0);
+	KUNIT_EXPECT_FALSE(test, fx->phy_priv.active);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.rate, 0U);
+
+	/* Supply completed impedance calibration and verify cold bring-up runs. */
+	fx->dptx_regs[0x1c04 / 4] = 1;
+	KUNIT_ASSERT_EQ(test, dptx_phy_set_mode(&fx->phy, PHY_MODE_DP, 0), 0);
+	KUNIT_EXPECT_TRUE(test, fx->phy_priv.active);
+	KUNIT_EXPECT_EQ(test, fx->core_regs[0x10 / 4] & 0xfU, 2U);
+	KUNIT_EXPECT_NE(test, fx->core_regs[0x48 / 4], 0U);
+
+	/* Non-T8152 PHYs are unaffected by dptx_phy_restore(). */
+	t6050 = dptx_test_setup_phy(test, "apple-dptx-t6050-pm", DPTX_PHY_T6050);
+	t6050->phy_priv.active = true;
+	t6050->phy_priv.rate = 5400;
+	dev_set_drvdata(t6050->phy_priv.dev, &t6050->phy_priv);
+	KUNIT_ASSERT_EQ(test, dptx_phy_restore(t6050->phy_priv.dev), 0);
+	KUNIT_EXPECT_TRUE(test, t6050->phy_priv.active);
+	KUNIT_EXPECT_EQ(test, t6050->phy_priv.rate, 5400U);
+}
+
 static struct kunit_case apple_dptx_phy_test_cases[] = {
 #ifdef CONFIG_PM
 	KUNIT_CASE(dptx_phy_t6050_reuse_test),
@@ -2083,6 +2170,7 @@ static struct kunit_case apple_dptx_phy_test_cases[] = {
 	KUNIT_CASE(dptx_phy_legacy_configure_validation_test),
 	KUNIT_CASE(dptx_phy_legacy_set_mode_locks_test),
 	KUNIT_CASE(dptx_phy_valid_configure_test),
+	KUNIT_CASE(dptx_phy_t8152_restore_resets_state_test),
 	{}
 };
 
