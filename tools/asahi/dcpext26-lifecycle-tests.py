@@ -91,6 +91,7 @@ static bool dptx_service_available(struct port *p) { return p->service; }
 static int dptxport_set_hpd(int *s,bool on) { assert(s&&!on);return result('H'); }
 static int dptxport_release_display(int *s) { assert(s);return result('R'); }
 static void apple_rtkit_flush_rx(int r) { (void)r;note('X'); }
+static void dcp_rtkit_flush_rx(struct apple_dcp *d) { apple_rtkit_flush_rx(d->rtk); }
 static void flush_workqueue(int q) { (void)q;note('W'); }
 static int iomfb_ext26_retain_epoch(struct apple_dcp *d) { (void)d;return result('K'); }
 static void dpavservep_detach(struct apple_dcp *d) { (void)d;note('E'); }

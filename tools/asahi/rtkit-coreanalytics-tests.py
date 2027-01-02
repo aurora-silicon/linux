@@ -82,6 +82,7 @@ struct apple_rtkit_ops {
 	unsigned int flags;
 	void (*recv_message)(void *, u8, u64);
 	void (*recv_message_timed)(void *, u8, u64, u64);
+	void (*recv_message_drop)(void *, u8, u64);
 	int (*shmem_setup)(void *, struct apple_rtkit_shmem *);
 	int (*shmem_setup_ep)(void *, u8, struct apple_rtkit_shmem *);
 };

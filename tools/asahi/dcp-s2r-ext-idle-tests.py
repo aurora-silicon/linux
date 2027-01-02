@@ -39,13 +39,13 @@ MUTATIONS: dict[str, tuple[str, str]] = {
         "\tapple_rtkit_poll(dcp->rtk);\n",
     ),
     "retry-on-refusal": (
-        "\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
+        "\tret = dcp_rtkit_sleep_stop(dcp, control);\n"
         "\tif (!ret)\n"
         "\t\treturn 0;\n",
-        "\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
+        "\tret = dcp_rtkit_sleep_stop(dcp, control);\n"
         "\tif (ret && !READ_ONCE(dcp->crashed) &&\n"
         "\t    (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN))\n"
-        "\t\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
+        "\t\tret = dcp_rtkit_sleep_stop(dcp, control);\n"
         "\tif (!ret)\n"
         "\t\treturn 0;\n",
     ),
@@ -314,6 +314,11 @@ static void apple_rtkit_flush_rx(struct apple_rtkit *rtk)
 	record(EV_RTKIT_FLUSH_RX, 0);
 }
 
+static void dcp_rtkit_flush_rx(struct apple_dcp *dcp)
+{
+	apple_rtkit_flush_rx(dcp->rtk);
+}
+
 static int iomfb_wait_channels_idle(struct apple_dcp *dcp, unsigned int ms)
 {
 	(void)dcp;
@@ -348,6 +353,11 @@ static int apple_rtkit_sleep_stop_wrap(struct apple_rtkit *rtk, void *control)
 	return ret;
 }
 #define apple_rtkit_sleep_stop apple_rtkit_sleep_stop_wrap
+
+static int dcp_rtkit_sleep_stop(struct apple_dcp *dcp, void *control)
+{
+	return apple_rtkit_sleep_stop(dcp->rtk, control);
+}
 
 static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->is_typec; }
 static int dcp_ext_idle_suspend(struct apple_dcp *dcp) { (void)dcp; return 0; }
