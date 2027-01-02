@@ -39,6 +39,7 @@ fn overlaps(a: u64, n: usize, b: u64, m: usize) -> bool {
 }
 
 pub(crate) struct SepHandoff {
+    from_boot_dt: bool,
     flags: u32,
     shmem: HandoffRegion,
     xarm: [HandoffRegion; 2],
@@ -105,6 +106,7 @@ impl SepHandoff {
             messages.push(msg0, GFP_KERNEL)?;
         }
         let h = Self {
+            from_boot_dt: false,
             flags: word(c"flags")?,
             shmem: region(c"shmem-pa", c"shmem-iova", c"shmem-size")?,
             xarm: [
@@ -184,10 +186,12 @@ impl SepHandoff {
     }
 
     pub(crate) fn load(dev: &device::Device, table: &mut EndpointTable) -> Result<Option<Self>> {
-        let Some(mut h) = dt::sep_handoff()? else {
+        let from_boot_dt = crate::pm::handoff_from_boot_dt();
+        let Some(mut h) = dt::sep_handoff(from_boot_dt)? else {
             return Ok(None);
         };
-        h.shmem.check(dev)?;
+        h.from_boot_dt = from_boot_dt;
+        h.shmem.check(dev, from_boot_dt)?;
         for &id in h.endpoints.iter() {
             table.slot(id)?;
         }
@@ -197,7 +201,7 @@ impl SepHandoff {
         let mut log = KVec::from_elem(0u8, size, GFP_KERNEL | __GFP_NOWARN)?;
         // SAFETY: log is writable for size bytes and the shim checks the
         // reservation before mapping, copying and unmapping the log.
-        to_result(unsafe { sep_copy_mbl(h.mbl_pa, log.as_mut_ptr(), size) })?;
+        to_result(unsafe { sep_copy_mbl(h.mbl_pa, log.as_mut_ptr(), size, from_boot_dt) })?;
         MblHeader::parse(&log, &h)?;
         h.measured_boot_log = log;
         Ok(Some(h))
@@ -218,8 +222,8 @@ impl SepHandoff {
             allocated,
             declared_in: declared.0,
             declared_out: declared.1,
-            inbound: Buffer::inherit(dev, regions[0])?,
-            outbound: Buffer::inherit(dev, regions[1])?,
+            inbound: Buffer::inherit(dev, regions[0], self.from_boot_dt)?,
+            outbound: Buffer::inherit(dev, regions[1], self.from_boot_dt)?,
             registered: true,
         }))
     }
@@ -300,18 +304,37 @@ impl MblHeader {
 }
 
 extern "C" {
-    fn sep_copy_mbl(pa: u64, out: *mut u8, size: usize) -> i32;
-    fn sep_check_dma(dev: *mut core::ffi::c_void, pa: u64, iova: u64, size: usize) -> i32;
-    fn sep_map_ool(dev: *mut core::ffi::c_void, pa: u64, size: usize) -> *mut u8;
+    fn sep_copy_mbl(pa: u64, out: *mut u8, size: usize, from_boot_dt: bool) -> i32;
+    fn sep_check_dma(
+        dev: *mut core::ffi::c_void,
+        pa: u64,
+        iova: u64,
+        size: usize,
+        from_boot_dt: bool,
+    ) -> i32;
+    fn sep_map_ool(
+        dev: *mut core::ffi::c_void,
+        pa: u64,
+        size: usize,
+        from_boot_dt: bool,
+    ) -> *mut u8;
     fn sep_unmap_ool(ptr: *mut u8);
     fn sep_handoff_publish(dev: *mut core::ffi::c_void, log: *const u8, size: usize) -> i32;
     fn sep_handoff_unpublish(dev: *mut core::ffi::c_void);
 }
 
 impl HandoffRegion {
-    fn check(&self, dev: &device::Device) -> Result<()> {
+    fn check(&self, dev: &device::Device, from_boot_dt: bool) -> Result<()> {
         // SAFETY: the device is live, the shim only queries its DMA domain.
-        to_result(unsafe { sep_check_dma(dev.as_raw().cast(), self.pa, self.iova, self.size) })
+        to_result(unsafe {
+            sep_check_dma(
+                dev.as_raw().cast(),
+                self.pa,
+                self.iova,
+                self.size,
+                from_boot_dt,
+            )
+        })
     }
 }
 
@@ -330,10 +353,10 @@ pub(crate) struct Mapping {
 }
 
 impl Buffer {
-    fn inherit(dev: &device::Device, region: HandoffRegion) -> Result<Self> {
-        region.check(dev)?;
+    fn inherit(dev: &device::Device, region: HandoffRegion, from_boot_dt: bool) -> Result<Self> {
+        region.check(dev, from_boot_dt)?;
         // SAFETY: checked reserved, disjoint and device mapped above.
-        let ptr = unsafe { sep_map_ool(dev.as_raw().cast(), region.pa, region.size) };
+        let ptr = unsafe { sep_map_ool(dev.as_raw().cast(), region.pa, region.size, from_boot_dt) };
         if ptr.is_null() {
             return Err(ENOMEM);
         }
