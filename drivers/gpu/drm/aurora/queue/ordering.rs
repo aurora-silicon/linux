@@ -1027,8 +1027,9 @@ pub(crate) fn g17p_wait_action(
     }
 }
 
-pub(crate) fn next_wait_gated(
-    gate: &mut Option<Fence>, gate_fails: bool, waits: &mut KVec<Fence>, failed: &mut bool,
+/// Check the gate separately so Tier 3 can still pass input waits to firmware.
+pub(crate) fn pending_gate(
+    gate: &mut Option<Fence>, gate_fails: bool, failed: &mut bool,
 ) -> Option<Fence> {
     if let Some(f) = gate.as_ref() {
         if !shim::fence_is_signaled(f.raw()) { return Some(f.clone()); }
@@ -1036,6 +1037,15 @@ pub(crate) fn next_wait_gated(
             *failed |= shim::fence_error(f.raw()) < 0;
         }
         *gate = None;
+    }
+    None
+}
+
+pub(crate) fn next_wait_gated(
+    gate: &mut Option<Fence>, gate_fails: bool, waits: &mut KVec<Fence>, failed: &mut bool,
+) -> Option<Fence> {
+    if let Some(f) = pending_gate(gate, gate_fails, failed) {
+        return Some(f);
     }
     while let Some(f) = waits.last() {
         if !shim::fence_is_signaled(f.raw()) { return Some(f.clone()); }

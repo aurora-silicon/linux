@@ -3164,18 +3164,24 @@ impl StampSlot {
     }
 
     pub(crate) fn abort_all(&self, err: Error) {
-        self.abort(err, false);
+        self.abort_all_with(err, |_| {});
+    }
+
+    /// Notify the owner of each aborted stamp before signalling its fence.
+    /// The callback runs under the slot lock and must not sleep.
+    pub(crate) fn abort_all_with(&self, err: Error, mut on_abort: impl FnMut(u64)) {
+        self.abort(err, false, &mut on_abort);
     }
 
     pub(crate) fn time_out_all(&self, err: Error) {
-        self.abort(err, true);
+        self.abort(err, true, &mut |_| {});
     }
 
     pub(crate) fn end_held_traversal(&self) {
         self.inner.lock().held_traversal = 0;
     }
 
-    fn abort(&self, err: Error, hold_qos: bool) {
+    fn abort(&self, err: Error, hold_qos: bool, on_abort: &mut dyn FnMut(u64)) {
         const ABORT_BATCH: usize = 8;
         loop {
             let mut count = 0usize;
@@ -3205,6 +3211,7 @@ impl StampSlot {
                     let e = g.ring[idx].failed.take().or(pending_err).unwrap_or(err);
                     self.settled_unfinished.fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
                     if let Some(f) = g.ring[idx].fence.take() {
+                        on_abort(g.ring[idx].stamp_value);
                         f.set_error(e);
                         to_signal[count] = Some(f);
                     }

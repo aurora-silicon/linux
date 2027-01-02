@@ -889,6 +889,21 @@ mod kick_output_tests {
         assert!(matches!(retry_timeline(), Ok(true)));
     }
     #[test]
+    fn test_tier3_deferred_failure_clears_vm_hint() {
+        let hint = AtomicU32::new(1);
+        let budget = QueueBudget::new().unwrap();
+        let parts = KickParts::new(3, KVec::new(), KVec::new(), &budget).unwrap();
+        for (error, expected) in [(None, 1), (Some(ECANCELED), 0), (None, 0)] {
+            let out = shim::OutFence::new().unwrap().defer();
+            let mut d = PartForTest::new(&parts, &budget).0;
+            d.out = Some(out.clone());
+            Queue::resolve_tier3_deferred_many(&hint, d, &[], error);
+            assert!(shim::fence_is_signaled(out.raw()));
+            assert_eq!(shim::fence_error(out.raw()), error.map_or(0, |e| e.to_errno()));
+            assert_eq!(hint.load(Ordering::Acquire), expected);
+        }
+    }
+    #[test]
     fn test_tier3_render_waits_prior_render_only_on_ta_prior() {
         let mut cmd = DecodedCmd::zeroed();
         cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;

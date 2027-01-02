@@ -403,6 +403,17 @@ pub(crate) enum Tier3RecoveryDrainOutcome {
     TimedOutUnhealthy,
 }
 
+/// The pool slot of the compute command with `stamp` on compute queue `qi`. Each queue counts its
+/// own stamps, so the stamp alone does not name a command.
+pub(crate) fn tier3_compute_slot_of(
+    queues: &[u8], stamps: &[u64], qi: usize, stamp: u64,
+) -> Option<usize> {
+    queues
+        .iter()
+        .zip(stamps)
+        .position(|(&q, &s)| stamp != 0 && usize::from(q) == qi && s == stamp)
+}
+
 /// Every DM queue: compute, then 3D, then TA.
 pub(crate) const TIER3_DM_QUEUES: usize = COMP_QUEUES + FS_QUEUES + 1;
 pub(crate) const TIER3_DM_FS: usize = COMP_QUEUES;
@@ -419,11 +430,44 @@ pub(crate) fn tier3_dm_queue_for_slot(event_slot: u32) -> Option<usize> {
         .or_else(|| tier3_fs_queue_for_slot(event_slot).map(|qi| TIER3_DM_FS + qi))
 }
 
+/// A running compute job listed alongside the fault can return a completion stamp
+/// after recovery with its output missing. Report that loss without blaming its queue.
+/// There is no such evidence for an unattributed tiler or fragment job.
+pub(crate) fn tier3_snapshot_failure(
+    flags: u32,
+    target: u64,
+    completed: impl FnOnce(usize) -> u64,
+) -> Option<(usize, Error)> {
+    let detail = v27_2_abi::snapshot_detail(flags);
+    let dm = tier3_dm_queue_for_slot(detail.stamp_slot)?;
+    let err = if detail.attributed {
+        EIO
+    } else if dm < TIER3_DM_FS && !detail.tiler {
+        ENODEV
+    } else {
+        return None;
+    };
+    (flags & 1 != 0 && !Tier3CursorGate::covers(completed(dm), target)).then_some((dm, err))
+}
+
+/// A DM queue can be empty before its last stamp arrives. In particular, fragment stores
+/// are not visible until the user stamp advances. Only the normal retirement path knows
+/// which stopped commands can retire on cursor advance alone. Count remaining stamps
+/// once the queues are empty. Submissions are gated, so only retirement changes the count.
+pub(crate) fn tier3_pending_stamps(
+    queues_empty: bool,
+    compute: &[Arc<StampSlot>],
+    render: &StampSlot,
+) -> Option<usize> {
+    queues_empty.then(|| render.in_flight() + compute.iter().map(|s| s.in_flight()).sum::<usize>())
+}
+
 /// What one look at the DM queues found during the drain wait.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Tier3DrainSample {
     pub(crate) cursors: [u32; TIER3_DM_QUEUES],
-    pub(crate) drained: bool,
+    /// None while any queue is still active.
+    pub(crate) pending_stamps: Option<usize>,
     pub(crate) reopened: bool,
     pub(crate) live: bool,
 }
@@ -444,6 +488,8 @@ pub(crate) struct Tier3DrainWatch {
     blamed_ms: i64,
     cursors: [u32; TIER3_DM_QUEUES],
     moved_at_ms: i64,
+    /// Stamps still missing after the last cursor caught up, and since when.
+    stamp_wait: Option<(usize, i64)>,
     /// The cursor of a queue with a stopped command, and since when it could have moved.
     blamed: [Option<(u32, i64)>; TIER3_DM_QUEUES],
     rounds: u32,
@@ -456,6 +502,7 @@ impl Tier3DrainWatch {
             blamed_ms: i64::from(kill_ms) + TIER3_RECOVERY_DRAIN_MS,
             cursors,
             moved_at_ms: 0,
+            stamp_wait: None,
             blamed: [None; TIER3_DM_QUEUES],
             rounds: 0,
             round_cursors: cursors,
@@ -479,6 +526,7 @@ impl Tier3DrainWatch {
 
     /// The firmware runs the queues again: stopped commands can leave from now on.
     pub(crate) fn begin_drain(&mut self, now_ms: i64) {
+        self.stamp_wait = None;
         for (_, since_ms) in self.blamed.iter_mut().flatten() {
             *since_ms = now_ms;
         }
@@ -506,14 +554,24 @@ impl Tier3DrainWatch {
         }
         if s.reopened {
             Some(Tier3RecoveryDrainOutcome::Reopened)
-        } else if s.drained {
+        } else if s.pending_stamps == Some(0) {
             Some(Tier3RecoveryDrainOutcome::Drained)
         } else if !s.live {
             Some(Tier3RecoveryDrainOutcome::Stopped)
-        } else if stuck || now_ms - self.moved_at_ms >= TIER3_RECOVERY_IDLE_MS {
-            Some(Tier3RecoveryDrainOutcome::TimedOutUnhealthy)
+        } else if let Some(pending) = s.pending_stamps {
+            // A killed command may never write its stamp. Once all queues are empty,
+            // give late stores a grace period after each retirement, then let cleanup
+            // fail just the missing fences. An empty queue cannot be stuck.
+            let wait = self.stamp_wait.get_or_insert((pending, now_ms));
+            if wait.0 != pending {
+                *wait = (pending, now_ms);
+            }
+            (now_ms - wait.1 >= TIER3_RECOVERY_DRAIN_MS)
+                .then_some(Tier3RecoveryDrainOutcome::Drained)
         } else {
-            None
+            self.stamp_wait = None;
+            (stuck || now_ms - self.moved_at_ms >= TIER3_RECOVERY_IDLE_MS)
+                .then_some(Tier3RecoveryDrainOutcome::TimedOutUnhealthy)
         }
     }
 
@@ -564,25 +622,28 @@ impl Tier3CursorGate {
         }
     }
 
+    fn compute_flight_index(&self, qi: usize, stamp: u64) -> Option<usize> {
+        (0..*self.comp_len.get(qi)?)
+            .map(|i| (self.comp_head[qi] + i) & (COMP_FLIGHT_RING - 1))
+            .find(|&idx| (self.comp_flights[qi][idx].stamp ^ stamp) & 0x00ff_ffff == 0)
+    }
+
     pub(crate) fn mark_compute_flight_failed(
         &mut self,
         qi: usize,
         stamp_val: u64,
     ) -> Option<u64> {
-        if qi >= COMP_QUEUES {
-            return None;
-        }
-        let mut i = 0;
-        while i < self.comp_len[qi] {
-            let idx = (self.comp_head[qi] + i) & (COMP_FLIGHT_RING - 1);
-            let f = &mut self.comp_flights[qi][idx];
-            if ((f.stamp as u32) & 0x00ff_ffff) == ((stamp_val as u32) & 0x00ff_ffff) {
-                f.failed = true;
-                return Some(f.stamp);
-            }
-            i += 1;
-        }
-        None
+        let idx = self.compute_flight_index(qi, stamp_val)?;
+        let f = &mut self.comp_flights[qi][idx];
+        f.failed = true;
+        Some(f.stamp)
+    }
+
+    /// A bystander still needs normal retirement. Keep any earlier ChannelError.
+    pub(crate) fn compute_bystander_stamp(&self, qi: usize, stamp: u64) -> Option<u64> {
+        let idx = self.compute_flight_index(qi, stamp)?;
+        let f = &self.comp_flights[qi][idx];
+        (!f.failed).then_some(f.stamp)
     }
 
     pub(crate) fn pop_back_compute(&mut self, qi: usize) {
@@ -1144,17 +1205,34 @@ pub(crate) const TIER3_DB_TA: u8 = 1 << 2;
 const INITIAL_TVB_BLOCKS: u32 = 64;
 const MAX_TVB_BLOCKS: u32 = PB_MAX_BLOCKS as u32;
 
+/// A fence that blocks publication. A slot may belong to another VM, so waiting
+/// for space must not turn that VM's failure into a failed input to this command.
+pub(crate) struct Tier3Wait {
+    pub(crate) fence: Fence,
+    pub(crate) gate_fails: bool,
+}
+
 /// Outcome of a non-blocking Tier 3 submission attempt.
 pub(crate) enum Tier3Submit {
     /// Command was published to firmware; `Fence` signals on completion via `StampSlot`.
     Submitted(Fence),
-    /// Pool/render slot or VM-handover backpressure; caller should wait on `Fence` in `Backlog`.
-    Wait(Fence),
+    /// Defer the command and retry when the fence signals.
+    Wait(Tier3Wait),
     /// Unacked tracking slots need firmware scan before reuse; caller should retry from `Backlog`.
     Retry,
     /// Base render scratch slots are all in flight; caller should expand VM scratch outside
     /// the submit lock and retry immediately.
     ExpandRenderScratch,
+}
+
+impl Tier3Submit {
+    pub(crate) fn wait_for_space(fence: Fence) -> Self {
+        Self::Wait(Tier3Wait { fence, gate_fails: false })
+    }
+
+    pub(crate) fn wait_for_dependency(fence: Fence) -> Self {
+        Self::Wait(Tier3Wait { fence, gate_fails: true })
+    }
 }
 
 fn rd32_vol(base: *mut u8, off: usize) -> u32 {
@@ -2072,6 +2150,18 @@ struct Tier3BootTables {
 }
 
 impl Tier3SubmitInner {
+    fn compute_vm(&self, qi: usize, stamp: u64) -> Option<&Arc<Vm>> {
+        let slot = tier3_compute_slot_of(&self.comp_slot_qi, &self.comp_slot_stamp, qi, stamp)?;
+        self.comp_slot_vm[slot].as_ref()
+    }
+
+    fn render_vm(&self, stamp: u64) -> Option<&Arc<Vm>> {
+        self.render.slot_state.iter().find_map(|st| match st {
+            RenderSlotState::InFlight { fs_stamp, _vm, .. } if *fs_stamp == stamp => Some(_vm),
+            _ => None,
+        })
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn new_boxed(
@@ -2869,10 +2959,20 @@ impl Tier3Runtime {
             // Invalidate pre-recovery FwSource generations before aborting slots so
             // concurrent submitters cannot adopt a soon-to-be-aborted stamp.
             self.recovery_gen.fetch_add(1, Ordering::AcqRel);
-            for slot in self.comp_slots.iter() {
-                slot.abort_all(err);
+            // A stamp can be missing even if firmware never named its command.
+            // A shared slot has no VM of its own. Report only the fences we abort.
+            for (qi, slot) in self.comp_slots.iter().enumerate() {
+                slot.abort_all_with(err, |stamp| {
+                    if let Some(vm) = s.compute_vm(qi, stamp) {
+                        vm.note_fault(ENODEV);
+                    }
+                });
             }
-            self.render_slot.abort_all(err);
+            self.render_slot.abort_all_with(err, |stamp| {
+                if let Some(vm) = s.render_vm(stamp) {
+                    vm.note_fault(ENODEV);
+                }
+            });
             let mut busy = s.comp_pool.state.busy_mask();
             while busy != 0 {
                 let slot = busy.trailing_zeros() as usize;
@@ -3854,7 +3954,7 @@ impl Tier3Runtime {
             let wait_f = self.comp_slots[qi]
                 .oldest_pending()
                 .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
-            return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+            return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
         }
         const TIER3_RECORDS_LATE_TIMEOUT_MS: i64 = 5000;
         let busy_mask = s.comp_pool.state.busy_mask();
@@ -3910,7 +4010,7 @@ impl Tier3Runtime {
                 let wait_f = self.comp_slots[qi]
                     .oldest_pending()
                     .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
-                return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                return Ok(wait_f.map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
             }
             v27_2_abi::PoolAdmission::Settle => {
                 let expired = match s.comp_records_late_since {
@@ -3948,7 +4048,7 @@ impl Tier3Runtime {
                 .oldest_pending()
                 .or_else(|| self.comp_slots.iter().find_map(|sl| sl.oldest_pending()));
             if let Some(f) = wait_f {
-                return Ok(Tier3Submit::Wait(f));
+                return Ok(Tier3Submit::wait_for_space(f));
             }
             if s.compute_queues.iter().any(|q| q.announced) {
                 let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
@@ -4599,7 +4699,7 @@ impl Tier3Runtime {
                 return Ok(self
                     .render_slot
                     .latest_pending()
-                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                    .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
             }
             if !s.render.handover.is_empty() {
                 let render_idle = s.render.active_scenes == 0 && dm_drained;
@@ -4610,7 +4710,7 @@ impl Tier3Runtime {
                     return Ok(self
                         .render_slot
                         .latest_pending()
-                        .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                        .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
                 }
             }
         } else if !s.render.handover.is_empty() {
@@ -4624,14 +4724,14 @@ impl Tier3Runtime {
                 return Ok(self
                     .render_slot
                     .latest_pending()
-                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                    .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
             }
         }
         if (need_large_tpc || need_large_tilemap) && s.render.active_scenes != 0 {
             return Ok(self
                 .render_slot
                 .latest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
         }
 
         let mapped = vm
@@ -4655,7 +4755,7 @@ impl Tier3Runtime {
             return Ok(self
                 .render_slot
                 .oldest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
         };
 
         const TIER3_RECORDS_LATE_TIMEOUT_MS: i64 = 5000;
@@ -4745,7 +4845,7 @@ impl Tier3Runtime {
                 return Ok(self
                     .render_slot
                     .oldest_pending()
-                    .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                    .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
             }
             v27_2_abi::PoolAdmission::Settle => {
                 let expired = match s.render.records_late_since {
@@ -4779,7 +4879,7 @@ impl Tier3Runtime {
         };
         let Some(cidx) = cidx else {
             if let Some(f) = self.render_slot.oldest_pending() {
-                return Ok(Tier3Submit::Wait(f));
+                return Ok(Tier3Submit::wait_for_space(f));
             }
             if s.fs_queues.iter().any(|q| q.announced) {
                 let _ = self.send_doorbell(FS_DOORBELL);
@@ -4835,7 +4935,7 @@ impl Tier3Runtime {
                     return Ok(self
                         .render_slot
                         .oldest_pending()
-                        .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                        .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
                 }
             }
         }
@@ -4852,7 +4952,7 @@ impl Tier3Runtime {
             return Ok(self
                 .render_slot
                 .oldest_pending()
-                .map_or(Tier3Submit::Retry, Tier3Submit::Wait));
+                .map_or(Tier3Submit::Retry, Tier3Submit::wait_for_space));
         }
 
         if let Err(e) = s.render.ensure_tvb_mapped(vm) {
@@ -5257,39 +5357,17 @@ impl Tier3Runtime {
                         }
                         let err = if error_type == 1 { ETIMEDOUT } else { EIO };
                         let stamp_val = u64::from(event_value >> 8);
-                        if pipe_type == 2 {
-                            if let Some(comp_qi) = comp_qi_opt {
-                                let target = self
-                                    .cursor_gate
-                                    .lock()
-                                    .mark_compute_flight_failed(comp_qi, stamp_val)
-                                    .unwrap_or(stamp_val);
-                                let _ = self.comp_slots[comp_qi].mark_entry_failed(target, err);
-                            }
-                        } else if pipe_type == 1 {
-                            if let Some(fs_qi) = fs_qi_opt {
-                                let global_stamp = self
-                                    .cursor_gate
-                                    .lock()
-                                    .mark_render_flight_failed(fs_qi, stamp_val);
-                                if let Some(global_stamp) = global_stamp {
-                                    let _ = self.render_slot.mark_entry_failed(global_stamp, err);
-                                }
-                            }
-                        } else if pipe_type == 0 {
-                            let render_stamp =
-                                self.cursor_gate.lock().render_stamp_of_ta(stamp_val);
-                            if let Some(render_stamp) = render_stamp {
-                                let _ = self.render_slot.mark_entry_failed(render_stamp, err);
-                            }
+                        let dm = match pipe_type {
+                            0 => Some(TIER3_DM_TA),
+                            1 => fs_qi_opt.map(|qi| TIER3_DM_FS + qi),
+                            2 => comp_qi_opt,
+                            _ => None,
+                        };
+                        if let Some(dm) = dm {
+                            self.fail_command(dm, stamp_val, err);
                         }
                         self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                         if queue_va != 0 {
-                            let dm = match pipe_type {
-                                0 => Some(TIER3_DM_TA),
-                                1 => fs_qi_opt.map(|qi| TIER3_DM_FS + qi),
-                                _ => comp_qi_opt,
-                            };
                             let cursors = self.retired_cursors();
                             let reply = v27_2_abi::encode_recover_channel(
                                 pipe_type,
@@ -5493,23 +5571,50 @@ impl Tier3Runtime {
         })
     }
 
-    /// The DM queue whose command a recovery snapshot entry blames for the stop. The snapshot
-    /// lists all running work, so most entries name bystanders.
-    fn blamed_dm_queue(&self, flags: u32, target: u32) -> Option<usize> {
-        let detail = v27_2_abi::snapshot_detail(flags);
-        if !detail.attributed {
-            return None;
+    /// Firmware stopped the command with `stamp` on DM queue `dm`: its fence gets `err` once the
+    /// command has left the queue, and its VM accepts no further work.
+    fn fail_command(&self, dm: usize, stamp: u64, err: Error) {
+        let s = self.submit.lock();
+        // A failed flight can retire on the cursor alone. Keep IRQ retirement
+        // out until both the fence error and the VM status are visible.
+        let mut gate = self.cursor_gate.lock();
+        let vm = if dm < TIER3_DM_FS {
+            let stamp = if err == ENODEV {
+                let flight = gate.compute_bystander_stamp(dm, stamp);
+                let Some(stamp) = flight else { return };
+                if !self.comp_slots[dm].mark_entry_failed(stamp, err) {
+                    return;
+                }
+                stamp
+            } else {
+                let flight = gate.mark_compute_flight_failed(dm, stamp);
+                let stamp = flight.unwrap_or(stamp);
+                let _ = self.comp_slots[dm].mark_entry_failed(stamp, err);
+                stamp
+            };
+            s.compute_vm(dm, stamp)
+        } else {
+            let flight = if dm == TIER3_DM_TA {
+                gate.render_stamp_of_ta(stamp)
+            } else {
+                gate.mark_render_flight_failed(dm - TIER3_DM_FS, stamp)
+            };
+            let Some(stamp) = flight else { return };
+            let _ = self.render_slot.mark_entry_failed(stamp, err);
+            s.render_vm(stamp)
+        };
+        if let Some(vm) = vm {
+            vm.note_fault(err);
         }
-        let dm = tier3_dm_queue_for_slot(detail.stamp_slot)?;
-        let fw_stamp_cpu = match dm {
+    }
+
+    fn completed_dm_stamp(&self, dm: usize) -> u64 {
+        let cpu = match dm {
             TIER3_DM_TA => self.ta_fw_stamp_cpu,
             _ if dm >= TIER3_DM_FS => self.fs.fw_stamp_cpu[dm - TIER3_DM_FS],
             _ => self.comp_user_stamp_cpu[dm],
         };
-        // A command that completed after all does not hold its queue.
-        let done = rd32_vol(fw_stamp_cpu as *mut u8, 0);
-        (!Tier3CursorGate::covers(Self::decode_tier3_stamp(done), u64::from(target >> 8)))
-            .then_some(dm)
+        Self::decode_tier3_stamp(rd32_vol(cpu as *mut u8, 0))
     }
 
     /// `blamed` holds the queues whose `ChannelError` was answered just before.
@@ -5586,9 +5691,14 @@ impl Tier3Runtime {
                 if (flags & 1) == 0 {
                     break;
                 }
-                let target = rd32_vol(self.control.cpu, off + 4);
-                if let Some(dm) = self.blamed_dm_queue(flags, target) {
-                    watch.blame(began.elapsed().as_millis(), dm, cursors[dm]);
+                let target = Self::decode_tier3_stamp(rd32_vol(self.control.cpu, off + 4));
+                if let Some((dm, err)) =
+                    tier3_snapshot_failure(flags, target, |dm| self.completed_dm_stamp(dm))
+                {
+                    if err != ENODEV {
+                        watch.blame(began.elapsed().as_millis(), dm, cursors[dm]);
+                    }
+                    self.fail_command(dm, target, err);
                 }
                 if v27_2_abi::stopped_tiler(flags) && !tpc_zeroed {
                     let active_vm = self.submit.lock().render.active_render_vm.clone();
@@ -5664,9 +5774,18 @@ impl Tier3Runtime {
                 // A further stop opens phase 1 shortly after its record.
                 wait_for_phase1 |= events.need_recovery;
                 self.drain_telemetry_rings();
+                let cursors = self.retired_cursors();
+                let queues_empty = self.all_dm_queues_drained();
+                if queues_empty {
+                    self.retire_slots_if_ready();
+                }
                 let sample = Tier3DrainSample {
-                    cursors: self.retired_cursors(),
-                    drained: self.all_dm_queues_drained(),
+                    cursors,
+                    pending_stamps: tier3_pending_stamps(
+                        queues_empty,
+                        &self.comp_slots,
+                        &self.render_slot,
+                    ),
                     reopened: self.recovery_phase_open(),
                     live: live(),
                 };
@@ -5756,9 +5875,8 @@ impl Tier3Runtime {
         }
         self.wait_cond(2000, crashed, || {
             self.retire_slots_if_ready();
-            self.comp_slots.iter().all(|s| s.in_flight() == 0)
-                && self.render_slot.in_flight() == 0
-                && self.all_dm_queues_drained()
+            tier3_pending_stamps(self.all_dm_queues_drained(), &self.comp_slots, &self.render_slot)
+                == Some(0)
         })?;
         let mut submit = self.submit.lock();
         if submit.auto_pm.is_uncertain() {
