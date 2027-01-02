@@ -1866,8 +1866,8 @@ static inline int zap_present_ptes(struct mmu_gather *tlb,
 	if (mm_is_subpage(mm)) {
 		if (folio_test_anon(folio))
 			return zap_present_anon_subpages(tlb, vma, folio, pte,
-					ptent, max_nr, addr, rss, force_flush,
-					force_break, any_skipped);
+					ptent, max_nr, addr, details, rss,
+					force_flush, force_break, any_skipped);
 		/* Native folio batching still expresses physical PAGE_SIZE steps. */
 		max_nr = 1;
 	}
