@@ -448,7 +448,7 @@ impl SksmContext {
     pub(crate) fn poison(&self) { self.poisoned.store(true, Ordering::Release); }
     pub(super) fn poisoned(&self) -> bool { self.poisoned.load(Ordering::Acquire) }
     pub(super) fn released(&self) -> bool { self.released.load(Ordering::Acquire) }
-    pub(super) fn kill_cookie(&self) -> u64 { self.kill_cookie.load(Ordering::Acquire) }
+    pub(crate) fn kill_cookie(&self) -> u64 { self.kill_cookie.load(Ordering::Acquire) }
     pub(super) fn killed(&self) -> bool { self.kill_cookie() != 0 }
 }
 

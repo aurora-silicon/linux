@@ -1538,6 +1538,7 @@ impl Firmware {
     }
 
     pub(super) fn reclaim_quarantined_sksm_inner(&self, mode: HeldKillMode) {
+        self.settle_failed_heads();
         self.post_held_kills(mode);
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();

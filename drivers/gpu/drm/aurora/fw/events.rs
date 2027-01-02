@@ -1385,7 +1385,7 @@ impl Firmware {
         false
     }
 
-    fn completion_stamp(ent: &SlotEntry) -> u64 {
+    pub(super) fn completion_stamp(ent: &SlotEntry) -> u64 {
         let fs = ent.user_stamp_cpu as *mut u8;
         let ta = ent.watch.as_ref().map_or(0, |w| w.tiling_stamp_cpu);
         if ta == 0 {

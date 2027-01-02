@@ -1989,7 +1989,9 @@ mod suite {
 
                 // Quarantine entry precedes the kill. A pending job must still block sleep.
                 let detach = |entry: &mut Option<SlotEntry>, mode| {
-                    SlotEntry::detach(entry, ev, &active, &aliases, mode)
+                    SlotEntry::detach(
+                        entry, ev, &active, &aliases, &mut fw::GoneHeads::default(), 0, mode,
+                    )
                 };
                 if let Some(ent) = detach(&mut entry, SlotFinish::IfIdle) {
                     ent.finish(0);
@@ -2071,13 +2073,16 @@ mod suite {
         }
         aliases.set(q_ta, q_fs);
 
+        let mut gone = fw::GoneHeads::default();
         /* Quarantine entry with in_flight() > 0 keeps slots, active bits, aliases, and fences live. */
         checks!(
             SlotEntry::detach(
-                &mut slots[q_comp_ev as usize], q_comp_ev, &active, &aliases, SlotFinish::IfIdle,
+                &mut slots[q_comp_ev as usize], q_comp_ev, &active, &aliases, &mut gone, 0,
+                SlotFinish::IfIdle,
             ).is_none(),
             SlotEntry::detach(
-                &mut slots[q_fs as usize], q_fs, &active, &aliases, SlotFinish::IfIdle,
+                &mut slots[q_fs as usize], q_fs, &active, &aliases, &mut gone, 0,
+                SlotFinish::IfIdle,
             ).is_none(),
             active.is_set(q_comp_ev),
             active.is_set(q_fs),
@@ -2163,7 +2168,7 @@ mod suite {
          * aborts remaining fences with -ECANCELED. */
         for ev in [q_comp_ev, q_fs] {
             let ent = ok!(SlotEntry::detach(
-                &mut slots[ev as usize], ev, &active, &aliases, SlotFinish::Always,
+                &mut slots[ev as usize], ev, &active, &aliases, &mut gone, 0, SlotFinish::Always,
             ).ok_or(EINVAL));
             ent.finish(0);
         }

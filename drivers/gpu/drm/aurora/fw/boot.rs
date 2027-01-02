@@ -548,6 +548,7 @@ impl Firmware {
                 idle_fl_post <- new_mutex!(()),
                 event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!(slots_init),
+                gone_heads <- new_spinlock_irq!(GoneHeads::default()),
                 active_slots: ActiveSlotMask::new(),
                 aux_slot_aliases: AuxSlotAliases::new(),
                 event_lock <- new_spinlock_irq!(()),
