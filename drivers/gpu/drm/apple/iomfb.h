@@ -440,8 +440,9 @@ struct iomfb_property {
 } __packed;
 
 /*
- * The two IOMFB parameters macOS sends to an external display after each mode
- * set (see dcp_external_hdr_hints()).  Split out so it can be unit tested.
+ * The two IOMFB parameters sent to an external display after each mode set
+ * (see dcp_external_hdr_hints() and dcp_peer_finish_v27()).  Split out so
+ * they can be unit tested.
  */
 void iomfb_external_hdr_hint_values(bool pq, struct iomfb_property out[2]);
 

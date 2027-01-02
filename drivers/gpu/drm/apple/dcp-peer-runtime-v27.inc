@@ -44,8 +44,8 @@ static int dcp_peer_param_v27(struct apple_dcp *dcp, struct apple_dcp *peer, u32
 /*
  * What macOS sends to both engines before a paired mode set (A411 2; adaptive
  * sync, parameter 15, its minimum rate or 0 for a fixed rate; parameter 0x1f)
- * and after it (A449; parameter 3 = 1.0; A453; parameter 6 = 2.0 for a PQ
- * colour mode, else 1.0).
+ * and after it (A449; parameter 3; A453; parameter 6, both from
+ * iomfb_external_hdr_hint_values() at unity so PQ buffers are not doubled).
  */
 static int dcp_peer_prepare_v27(struct apple_dcp *dcp, struct apple_dcp *peer, u32 min_vrr)
 {
@@ -58,15 +58,17 @@ static int dcp_peer_prepare_v27(struct apple_dcp *dcp, struct apple_dcp *peer, u
 
 static void dcp_peer_finish_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 {
+	struct iomfb_property hints[2];
 	u8 config[0x84] = {};
 	__le32 zero = 0, tile[2] = {};
 
+	iomfb_external_hdr_hint_values(dcp->output_hdr, hints);
 	put_unaligned_le32(1, config + 0x1c);
 	put_unaligned_le32(1, config + 0x3c);
 	if (!dcp_peer_both_v27(dcp, peer, "A449", config, sizeof(config), NULL, 0x7c, false) &&
-	    !dcp_peer_param_v27(dcp, peer, 3, 1, 0x10000) &&
+	    !dcp_peer_param_v27(dcp, peer, hints[0].id, 1, hints[0].value) &&
 	    !dcp_peer_both_v27(dcp, peer, "A453", &zero, sizeof(zero), tile, sizeof(tile), false) &&
-	    !dcp_peer_param_v27(dcp, peer, 6, 1, dcp->output_hdr ? 0x20000 : 0x10000))
+	    !dcp_peer_param_v27(dcp, peer, hints[1].id, 1, hints[1].value))
 		dev_info(dcp->dev, "paired engines report %ux%u each\n",
 			 le32_to_cpu(tile[0]), le32_to_cpu(tile[1]));
 }
