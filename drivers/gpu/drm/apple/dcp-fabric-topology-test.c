@@ -1365,6 +1365,7 @@ static void topology_dsc_unlist(void *data)
 {
 	struct topology_dsc *ctx = data;
 
+	cancel_work_sync(&ctx->t->dcp[0].typec_dsc_wq);
 	guard(mutex)(&dcp_typec_fabric_lock);
 	for (unsigned int p = 0; p < 2; p++)
 		list_del(&ctx->t->port[p].link);
@@ -1403,23 +1404,24 @@ static struct topology_dsc *topology_dsc_init(struct kunit *test)
 		t->dcp[i].nr_modes = 1;
 		t->dcp[i].modes_admitted = true;
 	}
-	guard(mutex)(&dcp_typec_fabric_lock);
-	for (unsigned int p = 0; p < 2; p++) {
-		struct apple_dcp_typec_port *port = &t->port[p];
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		for (unsigned int p = 0; p < 2; p++) {
+			struct apple_dcp_typec_port *port = &t->port[p];
 
-		port->owner = &t->route[p][p];
-		port->owner->selected = true;
-		t->dcp[p].active_typec_route = port->owner;
-		port->dp_wanted = true;
-		port->dp_hpd = true;
-		port->hpd = true;
-		t->dcp[p].typec_cable_connected = true;
-		t->dcp[p].dptxport[0].connected = true;
-		t->dcp[p].connector = &t->connector[p][p];
-		t->dcp[p].typec_connector = &t->connector[p][p];
-		t->connector[p][p].connected = true;
-		INIT_WORK(&t->dcp[p].typec_dsc_wq, topology_noop);
-		list_add_tail(&port->link, &dcp_typec_ports);
+			port->owner = &t->route[p][p];
+			port->owner->selected = true;
+			t->dcp[p].active_typec_route = port->owner;
+			port->dp_wanted = true;
+			port->dp_hpd = true;
+			port->hpd = true;
+			t->dcp[p].typec_cable_connected = true;
+			t->dcp[p].dptxport[0].connected = true;
+			t->dcp[p].connector = &t->connector[p][p];
+			t->dcp[p].typec_connector = &t->connector[p][p];
+			t->connector[p][p].connected = true;
+			INIT_WORK(&t->dcp[p].typec_dsc_wq, topology_noop);
+			list_add_tail(&port->link, &dcp_typec_ports);
+		}
 	}
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_dsc_unlist, ctx), 0);
 	return ctx;
@@ -1554,9 +1556,11 @@ static void topology_dsc_once_test(struct kunit *test)
 {
 	struct topology_dsc *ctx = topology_dsc_init(test);
 	struct dcp_topology_test *t = ctx->t;
+	bool moved;
 
 	scoped_guard(mutex, &dcp_typec_fabric_lock)
-		KUNIT_ASSERT_TRUE(test, dcp_typec_dsc_move_locked(&t->dcp[0]));
+		moved = dcp_typec_dsc_move_locked(&t->dcp[0]);
+	KUNIT_ASSERT_TRUE(test, moved);
 	dcp_typec_dsc_work(&t->dcp[1].typec_dsc_wq);
 	KUNIT_EXPECT_TRUE(test, t->port[0].dsc_moved);
 	KUNIT_EXPECT_TRUE(test, t->port[1].dsc_moved);
