@@ -80,6 +80,9 @@
 
 #define DCS_CH_STRIDE		0x200000UL
 #define DCS_CH_SIZE		0x40
+#define DCS_CTL_OFF		0x20
+#define DCS_CTL_CLK_GATE	BIT(8)
+#define DCS_CTL_PWR_GATE	BIT(12)
 
 #define PTD_SOC_DEV_REQ_READ	0x01e00
 #define PTD_SOC_DEV_REQ_WRITE	0x10f00
@@ -282,6 +285,8 @@ struct t6041_sleep {
 	/* Each AMCC plane's cache ways (+0x2800) and status (+0x2804). */
 	u32 pre_ways[4 * AMCC_MAX_GROUPS];
 	u32 pre_cache[4 * AMCC_MAX_GROUPS];
+	/* Each populated DCS channel's DCS_CTL (+0x20) before commit. */
+	u32 pre_dcs_ctl[4 * AMCC_MAX_GROUPS];
 	bool mcc_restore_pending;
 	bool pre_a0;
 	/*
@@ -662,7 +667,9 @@ static void t6041_mcc_macos(struct t6041_sleep *s)
 	}
 	dsb(sy);
 	for (i = 0; i < 4 * s->ngroups; i++)
-		writel(readl(s->dcs[i] + 0x20) | 0x1100, s->dcs[i] + 0x20);
+		writel(readl(s->dcs[i] + DCS_CTL_OFF) |
+		       DCS_CTL_PWR_GATE | DCS_CTL_CLK_GATE,
+		       s->dcs[i] + DCS_CTL_OFF);
 	dsb(sy);
 }
 
@@ -1077,6 +1084,32 @@ static void t6041_mcc_active(struct t6041_sleep *s)
 	}
 }
 
+/*
+ * Re-arm per-channel DCS dynamic power gating after wake while every AMCC and
+ * DCS PMGR domain is still held manual-active, before hardware AUTO_ENABLE is
+ * restored. Only channels that had BIT(12) set before sleep are updated.
+ */
+static void t6041_dcs_pg_restore(struct t6041_sleep *s)
+{
+	unsigned int i;
+	bool wrote = false;
+
+	for (i = 0; i < 4 * s->ngroups; i++) {
+		u32 cur;
+
+		if (!(s->pre_dcs_ctl[i] & DCS_CTL_PWR_GATE))
+			continue;
+		cur = readl(s->dcs[i] + DCS_CTL_OFF);
+		if (!(cur & DCS_CTL_PWR_GATE)) {
+			writel(cur | DCS_CTL_PWR_GATE, s->dcs[i] + DCS_CTL_OFF);
+			(void)readl(s->dcs[i] + DCS_CTL_OFF);
+			wrote = true;
+		}
+	}
+	if (wrote)
+		dsb(sy);
+}
+
 /* Restore display PMC votes; wait for the DVMR ack (+0x20). */
 static void t6041_pmc_votes(struct t6041_sleep *s)
 {
@@ -1116,6 +1149,7 @@ static void t6041_save(struct t6041_sleep *s)
 
 			s->pre_ways[i] = readl(plane + 0x2800);
 			s->pre_cache[i] = readl(plane + 0x2804);
+			s->pre_dcs_ctl[i] = readl(s->dcs[i] + DCS_CTL_OFF);
 		}
 		s->mcc_restore_pending = true;
 	}
@@ -1458,6 +1492,7 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 	if (!memory_ready)
 		return late;
 	t6041_mcc_active(s);
+	t6041_dcs_pg_restore(s);
 	s->mcc_restore_pending = false;
 	for (i = s->n_restore; i-- > 0;) {
 		void __iomem *reg = s->ps_restore[i];
@@ -1836,6 +1871,18 @@ static const struct platform_suspend_ops t6041_sleep_ops = {
 static void t6041_iounmap(void *base)
 {
 	iounmap((void __iomem *)base);
+}
+
+static void __iomem *t6041_ioremap_np(struct device *dev, resource_size_t pa,
+				      resource_size_t size)
+{
+	void __iomem *base = ioremap_np(pa, size);
+
+	if (!base)
+		return NULL;
+	if (devm_add_action_or_reset(dev, t6041_iounmap, (void __force *)base))
+		return NULL;
+	return base;
 }
 
 static void __iomem *t6041_map_idx(struct device *dev, struct device_node *np,
@@ -2670,7 +2717,8 @@ static int t6041_map_mcc(struct t6041_sleep *s)
 
 			if (off + DCS_CH_SIZE > resource_size(&res))
 				return dev_err_probe(dev, -EINVAL, "%s too small\n", name);
-			s->dcs[4 * g + p] = devm_ioremap(dev, res.start + off, DCS_CH_SIZE);
+			s->dcs[4 * g + p] = t6041_ioremap_np(dev, res.start + off,
+							     DCS_CH_SIZE);
 			if (!s->dcs[4 * g + p])
 				return -ENOMEM;
 		}

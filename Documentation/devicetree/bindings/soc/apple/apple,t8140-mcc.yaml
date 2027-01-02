@@ -48,6 +48,53 @@ properties:
     items:
       maxItems: 1
 
+patternProperties:
+  "^dcs-ctl@[0-9a-f]+$":
+    type: object
+    additionalProperties: false
+    description:
+      Optional per-channel DCS_CTL register windows (T8142, T6041). Named
+      dcs-ctl rather than dcs so older kernels (which reject an unexpected
+      dcs child when dcs_pg is unset) ignore it and keep probing the cache
+      apertures.
+    properties:
+      reg:
+        minItems: 1
+        maxItems: 32
+        description:
+          Per-channel DCS_CTL control register words for DRAM channels.
+
+      reg-names:
+        minItems: 1
+        maxItems: 32
+        items:
+          pattern: '^dcs([0-9]|[12][0-9]|3[01])$'
+
+      apple,dcs-domains:
+        $ref: /schemas/types.yaml#/definitions/phandle-array
+        minItems: 1
+        maxItems: 32
+        items:
+          maxItems: 1
+        description:
+          Per-channel DCS PMGR power-state nodes paired one-to-one with
+          reg entries on SoCs whose channels can be fused off per SKU or
+          dynamically gated (such as T6041).
+
+      apple,amcc-domains:
+        $ref: /schemas/types.yaml#/definitions/phandle-array
+        minItems: 1
+        maxItems: 32
+        items:
+          maxItems: 1
+        description:
+          Per-channel AMCC PMGR power-state nodes paired one-to-one with
+          reg entries on SoCs whose AMCC slices can be fused off per SKU
+          or dynamically gated (such as T6041).
+
+    required:
+      - reg
+
 allOf:
   - if:
       properties:
@@ -151,36 +198,57 @@ allOf:
           required:
             - reg
 
-        "^dcs-ctl@[0-9a-f]+$":
-          type: object
-          additionalProperties: false
-          description:
-            Optional T8142 per-channel DCS_CTL register windows kept under
-            dcs-ctl rather than dcs so older kernels (which reject an
-            unexpected dcs child) ignore it and keep probing the cache
-            apertures.
-          properties:
-            reg:
-              minItems: 1
-              maxItems: 8
-              description:
-                Per-channel DCS_CTL control register words for populated DRAM
-                channels.
-
-            reg-names:
-              minItems: 1
-              maxItems: 8
-              items:
-                pattern: '^dcs[0-7]$'
-
-          required:
-            - reg
+        "^dcs-ctl@[0-9a-f]+$": true
 
       required:
         - compatible
         - reg
 
       additionalProperties: false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t6041-mcc
+              - apple,t8142-mcc
+    then:
+      patternProperties:
+        "^dcs@[0-9a-f]+$": false
+    else:
+      patternProperties:
+        "^dcs-ctl@[0-9a-f]+$": false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6041-mcc
+    then:
+      patternProperties:
+        "^dcs-ctl@[0-9a-f]+$":
+          required:
+            - apple,dcs-domains
+            - apple,amcc-domains
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8142-mcc
+    then:
+      patternProperties:
+        "^dcs-ctl@[0-9a-f]+$":
+          properties:
+            reg:
+              maxItems: 8
+            reg-names:
+              maxItems: 8
+              items:
+                pattern: '^dcs[0-7]$'
+            apple,dcs-domains: false
+            apple,amcc-domains: false
 
 unevaluatedProperties: false
 
@@ -221,6 +289,36 @@ examples:
                       <0x2 0x22400020 0x0 0x4>,
                       <0x2 0x22800020 0x0 0x4>;
                 reg-names = "dcs0", "dcs2", "dcs4", "dcs6";
+            };
+        };
+    };
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        ps_dcs_00: power-controller-0 {
+        };
+
+        ps_amcc0: power-controller-1 {
+        };
+
+        memory-controller@220000000 {
+            compatible = "apple,t6041-mcc", "apple,t8140-mcc";
+            reg = <0x2 0x20000000 0x0 0x4000>,
+                  <0x2 0x20040000 0x0 0x4000>,
+                  <0x2 0x20080000 0x0 0x4000>,
+                  <0x2 0x200c0000 0x0 0x4000>;
+            #address-cells = <2>;
+            #size-cells = <2>;
+            ranges;
+            nonposted-mmio;
+
+            dcs-ctl@220200020 {
+                reg = <0x2 0x20200020 0x0 0x4>;
+                reg-names = "dcs0";
+                apple,dcs-domains = <&ps_dcs_00>;
+                apple,amcc-domains = <&ps_amcc0>;
             };
         };
     };

@@ -29,6 +29,8 @@ typedef uint64_t u64;
 #define SPMI_NOTIFY_MASK	0x40
 #define AMCC_MAX_GROUPS		8
 #define AMCC_PLANE_STRIDE	0x40000
+#define DCS_CTL_OFF		0x20
+#define DCS_CTL_PWR_GATE	BIT(12)
 #define AOP_PS_WORDS		44
 #define WAKE_WORDS		9
 #define WAKE_MASK_OFF		0x0c
@@ -65,6 +67,7 @@ typedef uint64_t u64;
 
 #define read_sysreg(r) (sizeof(#r) ? 0ULL : 0ULL)
 #define read_sysreg_s(r) (sizeof(#r) ? 0ULL : 0ULL)
+#define dsb(opt) ((void)sizeof(#opt))
 #define udelay(us) ((void)(us))
 #define t6041_spin_us(us) ((void)(us))
 
@@ -89,6 +92,7 @@ struct t6041_sleep {
 	void __iomem *spmi_a0;
 	void __iomem *pmc;
 	unsigned int ngroups;
+	void __iomem *dcs[4 * AMCC_MAX_GROUPS];
 	void __iomem *amccb[AMCC_MAX_GROUPS];
 	void __iomem *wake;
 	void __iomem *perf;
@@ -120,6 +124,7 @@ struct t6041_sleep {
 	u32 pre_disp_cluster[2];
 	u32 pre_ways[4 * AMCC_MAX_GROUPS];
 	u32 pre_cache[4 * AMCC_MAX_GROUPS];
+	u32 pre_dcs_ctl[4 * AMCC_MAX_GROUPS];
 	bool mcc_restore_pending;
 	bool pre_a0;
 	u32 aop_pre[AOP_PS_WORDS];
@@ -141,6 +146,36 @@ static u32 clkgen_regs[0x100 / 4];
 static u32 spmi_regs[0x100 / 4];
 static u32 wake_regs[0x100 / 4];
 static u32 aop_ps_regs[AOP_PS_WORDS * 2];
+static u32 dcs_regs[4 * AMCC_MAX_GROUPS][0x40 / 4];
+static unsigned int dcs_reads[4 * AMCC_MAX_GROUPS];
+static unsigned int dcs_writes[4 * AMCC_MAX_GROUPS];
+static struct t6041_sleep *active_sleep;
+
+static int find_dcs_idx(const void *addr)
+{
+	unsigned int i;
+
+	for (i = 0; i < 4 * AMCC_MAX_GROUPS; i++) {
+		if ((const char *)addr >= (const char *)dcs_regs[i] &&
+		    (const char *)addr < (const char *)dcs_regs[i] + sizeof(dcs_regs[i]))
+			return (int)i;
+	}
+	return -1;
+}
+
+static void assert_memory_manual_active(void)
+{
+	if (!active_sleep)
+		return;
+	for (unsigned int i = 0; i < active_sleep->n_restore; i++) {
+		if (!test_bit(i, active_sleep->ps_memory))
+			continue;
+		if (!(ps_apcie_regs[i] & (PS_TARGET | PS_ACTUAL)))
+			continue;
+		assert(!(ps_apcie_regs[i] & PS_AUTO_ENABLE));
+		assert(FIELD_GET(PS_ACTUAL, ps_apcie_regs[i]) == 0xf);
+	}
+}
 
 static int find_ps_apcie_idx(const void *addr)
 {
@@ -209,8 +244,14 @@ static void update_port_ready(int p)
 static u32 readl(const void __iomem *addr)
 {
 	int idx = find_ps_apcie_idx(addr);
+	int dcs_idx = find_dcs_idx(addr);
 	int p;
 	bool is_phy;
+
+	if (dcs_idx >= 0) {
+		assert_memory_manual_active();
+		dcs_reads[dcs_idx]++;
+	}
 
 	if (idx >= 0 && ps_apcie_pending[idx] > 0) {
 		ps_apcie_pending[idx]--;
@@ -229,8 +270,14 @@ static u32 readl(const void __iomem *addr)
 static void writel(u32 val, void __iomem *addr)
 {
 	int idx = find_ps_apcie_idx(addr);
+	int dcs_idx = find_dcs_idx(addr);
 	int p;
 	bool is_phy;
+
+	if (dcs_idx >= 0) {
+		assert_memory_manual_active();
+		dcs_writes[dcs_idx]++;
+	}
 
 	if (idx >= 0) {
 		u32 target = FIELD_GET(PS_TARGET, val);
@@ -359,6 +406,13 @@ static void init_sleep(struct t6041_sleep *s)
 	memset(gp_port_regs, 0, sizeof(gp_port_regs));
 	memset(gpio_regs, 0, sizeof(gpio_regs));
 	memset(ps_pre_arr, 0, sizeof(ps_pre_arr));
+	memset(dcs_regs, 0, sizeof(dcs_regs));
+	memset(dcs_reads, 0, sizeof(dcs_reads));
+	memset(dcs_writes, 0, sizeof(dcs_writes));
+	active_sleep = s;
+
+	for (i = 0; i < 4 * AMCC_MAX_GROUPS; i++)
+		s->dcs[i] = dcs_regs[i];
 
 	for (i = 0; i < T6041_APCIE_PS_COUNT; i++) {
 		s->ps_apcie[i] = &ps_apcie_regs[i];
@@ -657,6 +711,90 @@ static void test_memory_refusal_and_retry(void)
 	assert(!(ps_apcie_regs[T6041_APCIE_ST0] & PS_AUTO_STATE));
 	assert(!ps_apcie_writes[fused]);
 }
+
+#ifdef TEST_DCS_PG_RESTORE
+/*
+ * Verify T6041 S2R DCS_CTL BIT(12) save/restore ordering, late-wake retention,
+ * binned 24-ch (ngroups=6) boundary, and no-op behavior when BIT(12) is clear.
+ */
+static void test_dcs_pg_save_and_restore(void)
+{
+	static u32 planes[6][4 * AMCC_PLANE_STRIDE / sizeof(u32)];
+	struct t6041_sleep s;
+	unsigned int mem0 = T6041_APCIE_ANS, mem1 = T6041_APCIE_GP;
+	unsigned int i;
+
+	init_sleep(&s);
+	s.ngroups = 6; /* 24-channel binned J616C */
+	for (i = 0; i < s.ngroups; i++)
+		s.amccb[i] = planes[i];
+	for (i = 0; i < 24; i++)
+		dcs_regs[i][DCS_CTL_OFF / 4] = 0x070a1100U;
+	/* Channel 3 had BIT(12) clear before sleep; channels 24..31 are unpopulated. */
+	dcs_regs[3][DCS_CTL_OFF / 4] = 0x070a0100U;
+	for (i = 24; i < 4 * AMCC_MAX_GROUPS; i++)
+		dcs_regs[i][DCS_CTL_OFF / 4] = 0x070a1100U;
+
+	s.ps_apcie[mem0] = NULL;
+	s.ps_apcie[mem1] = NULL;
+	s.gp_port[0] = NULL;
+	s.ps_memory[0] = BIT(mem0) | BIT(mem1);
+	ps_apcie_regs[mem0] = PS_TARGET | PS_AUTO_ENABLE | FIELD_PREP(PS_AUTO_STATE, 0xf) |
+			      FIELD_PREP(PS_ACTUAL, 0xf);
+	ps_apcie_regs[mem1] = PS_TARGET | PS_AUTO_ENABLE | FIELD_PREP(PS_AUTO_STATE, 0xf) |
+			      FIELD_PREP(PS_ACTUAL, 0xf);
+
+	assert(t6041_prepare_commit(&s) == 0);
+	t6041_save(&s);
+	assert(s.pre_dcs_ctl[0] == 0x070a1100U);
+	assert(s.pre_dcs_ctl[3] == 0x070a0100U);
+	assert(s.pre_dcs_ctl[23] == 0x070a1100U);
+	/* Fused-off channels 24..31 must never be read. */
+	for (i = 24; i < 4 * AMCC_MAX_GROUPS; i++) {
+		assert(dcs_reads[i] == 0);
+		assert(dcs_writes[i] == 0);
+	}
+
+	/* Simulate hardware reset clearing BIT(12) and a late memory domain on wake. */
+	for (i = 0; i < 24; i++)
+		dcs_regs[i][DCS_CTL_OFF / 4] = 0x070a0110U;
+	ps_apcie_regs[mem1] &= ~PS_ACTUAL;
+	ps_apcie_stuck[mem1] = true;
+	assert(t6041_ps_restore(&s) == 1);
+	assert(s.mcc_restore_pending);
+	assert(dcs_writes[0] == 0 && dcs_regs[0][DCS_CTL_OFF / 4] == 0x070a0110U);
+
+	/* Next suspend must preserve pre_dcs_ctl without overwriting with cleared BIT(12). */
+	spin_table_unhold_parked();
+	ps_apcie_stuck[mem1] = false;
+	ps_apcie_regs[mem1] |= PS_ACTUAL;
+	assert(t6041_prepare_commit(&s) == 0);
+	t6041_save(&s);
+	assert(s.pre_dcs_ctl[0] == 0x070a1100U);
+
+	/* Healthy wake restores BIT(12) before PS_AUTO_ENABLE and preserves BIT(4). */
+	assert(t6041_ps_restore(&s) == 0);
+	assert(!s.mcc_restore_pending);
+	assert(ps_apcie_regs[mem0] & PS_AUTO_ENABLE);
+	assert(ps_apcie_regs[mem1] & PS_AUTO_ENABLE);
+	for (i = 0; i < 24; i++) {
+		if (i == 3) {
+			assert(dcs_regs[i][DCS_CTL_OFF / 4] == 0x070a0110U);
+			assert(dcs_reads[i] == 1);
+			assert(dcs_writes[i] == 0);
+		} else {
+			assert(dcs_regs[i][DCS_CTL_OFF / 4] == 0x070a1110U);
+			/* 1 save read + 1 wake check read + 1 post-write readback. */
+			assert(dcs_reads[i] == 3);
+			assert(dcs_writes[i] == 1);
+		}
+	}
+	for (i = 24; i < 4 * AMCC_MAX_GROUPS; i++) {
+		assert(dcs_reads[i] == 0);
+		assert(dcs_writes[i] == 0);
+	}
+}
+#endif
 #endif
 
 int main(void)
@@ -668,6 +806,9 @@ int main(void)
 	test_wake_timeout_reported();
 #ifdef TEST_MEMORY_PREPARE
 	test_memory_refusal_and_retry();
+#ifdef TEST_DCS_PG_RESTORE
+	test_dcs_pg_save_and_restore();
+#endif
 #endif
 	printf("PASS: t6041-sleep auto-PM tests\n");
 	return 0;

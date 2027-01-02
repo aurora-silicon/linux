@@ -10,12 +10,16 @@
 struct apple_mcc_test {
 	struct apple_mcc mcc;
 	unsigned int reject_plane;
+	unsigned int stuck_flush_plane;
 	unsigned long attempted;
 	unsigned long disabled;
 	unsigned long flushed;
 	u32 dcs_ctl_val[MCC_MAX_DCS_CH];
 	unsigned int dcs_ctl_reads[MCC_MAX_DCS_CH];
 	unsigned int dcs_ctl_writes[MCC_MAX_DCS_CH];
+	u32 dcs_ps_val[MCC_MAX_DCS_CH];
+	u32 amcc_ps_val[MCC_MAX_DCS_CH];
+	unsigned int pmgr_reads;
 	unsigned int t8132_disable_calls;
 	unsigned int t8132_enable_calls;
 	int t8132_disable_ret;
@@ -60,6 +64,15 @@ static int apple_mcc_test_restored_cold(void)
 	return ctx->restored_cold;
 }
 #endif
+
+static u32 apple_mcc_test_pmgr_read(struct apple_mcc *mcc, void __iomem *reg)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->pmgr_reads++;
+	return readl(reg);
+}
 
 static u32 apple_mcc_test_dcs_ctl_read(struct apple_mcc *mcc, unsigned int ch)
 {
@@ -163,8 +176,16 @@ static void apple_mcc_test_write(struct apple_mcc *mcc, unsigned int plane,
 	}
 	if (offset == MCC_CACHE_FLUSH) {
 		ctx->flushed |= BIT(plane);
-		/* Model a cache whose flush completes immediately. */
-		val = 0;
+		/* Model a cache whose flush completes unless injected as stuck. */
+		if (plane != ctx->stuck_flush_plane)
+			val = 0;
+	}
+	if (offset == MCC_CACHE_WAYS) {
+		writel(val, mcc->planes[plane] + offset);
+		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, val) |
+		       FIELD_PREP(MCC_CACHE_TAGS_POWERED, val),
+		       mcc->planes[plane] + MCC_CACHE_POWER);
+		return;
 	}
 	writel(val, mcc->planes[plane] + offset);
 }
@@ -182,6 +203,7 @@ static struct apple_mcc_test *apple_mcc_test_alloc(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
 	mcc->nr_planes = 3;
 	ctx->reject_plane = MCC_MAX_PLANES;
+	ctx->stuck_flush_plane = MCC_MAX_PLANES;
 	for (i = 0; i < mcc->nr_planes; i++) {
 		void *plane;
 
@@ -221,7 +243,7 @@ static void apple_mcc_test_quiesce(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, apple_mcc_enable(mcc), 0);
 	mcc->enabled = true;
-	apple_mcc_quiesce(mcc);
+	KUNIT_EXPECT_EQ(test, apple_mcc_quiesce(mcc), 0);
 	KUNIT_EXPECT_EQ(test, ctx->attempted, 7UL);
 	KUNIT_EXPECT_EQ(test, ctx->disabled, 7UL);
 	KUNIT_EXPECT_EQ(test, ctx->flushed, 7UL);
@@ -902,6 +924,245 @@ static void apple_mcc_test_t6000_probe_dcs_amcc_pg(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[MCC_MAX_DCS_CH - 1], 0x07071100U);
 }
 
+static void apple_mcc_test_t6041_dcs_pg_binned_and_full(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	struct resource *regs;
+	void __iomem **dcs_ps;
+	void __iomem **amcc_ps;
+	unsigned int ch;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->dummy_io = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->dummy_io);
+	regs = kunit_kcalloc(test, MCC_MAX_DCS_CH, sizeof(*regs), GFP_KERNEL);
+	dcs_ps = kunit_kcalloc(test, MCC_MAX_DCS_CH, sizeof(*dcs_ps), GFP_KERNEL);
+	amcc_ps = kunit_kcalloc(test, MCC_MAX_DCS_CH, sizeof(*amcc_ps), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_NOT_NULL(test, dcs_ps);
+	KUNIT_ASSERT_NOT_NULL(test, amcc_ps);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-t6041-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	mcc->dcs_pg_pmgr = apple_mcc_t6041_hw.dcs_pg_pmgr;
+	test->priv = ctx;
+
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t6041_hw.ways_off);
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t6041_hw.dcs_pg);
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t6041_hw.dcs_pg_pmgr);
+	KUNIT_EXPECT_TRUE(test, apple_mcc_ways_off_hw.ways_off);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_ways_off_hw.dcs_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_ways_off_hw.dcs_pg_pmgr);
+
+	kunit_activate_static_stub(test, apple_mcc_ioremap_np,
+				   apple_mcc_test_ioremap_np);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+
+	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++) {
+		resource_size_t base = 0x220200020ULL +
+				       (resource_size_t)(ch / 4) * 0x2000000ULL +
+				       (resource_size_t)(ch % 4) * 0x200000ULL;
+
+		regs[ch] = (struct resource)DEFINE_RES_MEM(base, sizeof(u32));
+		dcs_ps[ch] = (__force void __iomem *)&ctx->dcs_ps_val[ch];
+		amcc_ps[ch] = (__force void __iomem *)&ctx->amcc_ps_val[ch];
+		ctx->dcs_ctl_val[ch] = 0x070a0100U;
+	}
+
+	/* Negative controls: empty, undersized, missing PMGR domain, overflow. */
+	KUNIT_EXPECT_EQ(test, apple_mcc_attach_dcs_pmgr(mcc->dev, mcc, regs, dcs_ps,
+							amcc_ps, 0), -EINVAL);
+	regs[0].end = regs[0].start + 1;
+	KUNIT_EXPECT_EQ(test, apple_mcc_attach_dcs_pmgr(mcc->dev, mcc, regs, dcs_ps,
+							amcc_ps, 1), -EINVAL);
+	regs[0].end = regs[0].start + sizeof(u32) - 1;
+	dcs_ps[0] = NULL;
+	KUNIT_EXPECT_EQ(test, apple_mcc_attach_dcs_pmgr(mcc->dev, mcc, regs, dcs_ps,
+							amcc_ps, 1), -EINVAL);
+	dcs_ps[0] = (__force void __iomem *)&ctx->dcs_ps_val[0];
+	KUNIT_EXPECT_EQ(test, apple_mcc_attach_dcs_pmgr(mcc->dev, mcc, regs, dcs_ps,
+							amcc_ps, MCC_MAX_DCS_CH + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 0U);
+	KUNIT_EXPECT_EQ(test, mcc->nr_dcs_ctl, 0U);
+
+	/*
+	 * Binned 24-channel T6041 (e.g. J616C 36 GB): channels 0..23 active
+	 * with boot AUTO_ENABLE + AUTO_STATE=0xf, channels 24..31 fused off
+	 * (0x0f000300 or 0x00000000).
+	 */
+	for (ch = 0; ch < 24; ch++) {
+		ctx->amcc_ps_val[ch] = 0x1f0003ffU;
+		ctx->dcs_ps_val[ch] = 0x1f0003ffU;
+	}
+	for (ch = 24; ch < 28; ch++) {
+		ctx->amcc_ps_val[ch] = 0x0f000300U;
+		ctx->dcs_ps_val[ch] = 0x0f000300U;
+	}
+	for (ch = 28; ch < MCC_MAX_DCS_CH; ch++) {
+		ctx->amcc_ps_val[ch] = 0x00000000U;
+		ctx->dcs_ps_val[ch] = 0x00000000U;
+	}
+
+	KUNIT_ASSERT_EQ(test, apple_mcc_attach_dcs_pmgr(mcc->dev, mcc, regs, dcs_ps,
+							amcc_ps, MCC_MAX_DCS_CH), 0);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, 24U);
+	KUNIT_EXPECT_EQ(test, mcc->nr_dcs_ctl, 24U);
+	KUNIT_EXPECT_EQ(test, apple_mcc_dcs_pg_enable(mcc, true), 24U);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < 24; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x070a1100U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 1U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 1U);
+	}
+	for (ch = 24; ch < MCC_MAX_DCS_CH; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 0U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 0U);
+	}
+
+	/*
+	 * Teardown restore on T6041 must not touch DCS_CTL while PMP is active,
+	 * and must clear dcs_pg_active cleanly.
+	 */
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < 24; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x070a1100U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 1U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 1U);
+	}
+
+	/* Full 32-channel T6041 (all 8 AMCCs populated). */
+	mcc->nr_dcs_ctl = 0;
+	ctx->ioremap_calls = 0;
+	memset(ctx->dcs_ctl_reads, 0, sizeof(ctx->dcs_ctl_reads));
+	memset(ctx->dcs_ctl_writes, 0, sizeof(ctx->dcs_ctl_writes));
+	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++) {
+		ctx->amcc_ps_val[ch] = 0x1f0003ffU;
+		ctx->dcs_ps_val[ch] = 0x1f0003ffU;
+		ctx->dcs_ctl_val[ch] = 0x070a0100U;
+	}
+	KUNIT_ASSERT_EQ(test, apple_mcc_attach_dcs_pmgr(mcc->dev, mcc, regs, dcs_ps,
+							amcc_ps, MCC_MAX_DCS_CH), 0);
+	KUNIT_EXPECT_EQ(test, ctx->ioremap_calls, MCC_MAX_DCS_CH);
+	KUNIT_EXPECT_EQ(test, mcc->nr_dcs_ctl, MCC_MAX_DCS_CH);
+	KUNIT_EXPECT_EQ(test, apple_mcc_dcs_pg_enable(mcc, true), MCC_MAX_DCS_CH);
+	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++)
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x070a1100U);
+
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < MCC_MAX_DCS_CH; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x070a1100U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 1U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 1U);
+	}
+}
+
+static void apple_mcc_test_t6041_dcs_pg_inactive_skip(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	unsigned int ch;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-t6041-skip");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	mcc->dcs_pg_pmgr = true;
+	mcc->nr_dcs_ctl = 10;
+	test->priv = ctx;
+
+	for (ch = 0; ch < mcc->nr_dcs_ctl; ch++) {
+		mcc->amcc_ps[ch] = (__force void __iomem *)&ctx->amcc_ps_val[ch];
+		mcc->dcs_ps[ch] = (__force void __iomem *)&ctx->dcs_ps_val[ch];
+		ctx->amcc_ps_val[ch] = 0x1f0003ffU;
+		ctx->dcs_ps_val[ch] = 0x1f0003ffU;
+		ctx->dcs_ctl_val[ch] = 0x070a0100U;
+	}
+
+	/* ch 0: manual active (AUTO_ENABLE=0); ch 1: boot auto-active. */
+	ctx->amcc_ps_val[0] = 0x0f0003ffU;
+	ctx->dcs_ps_val[0] = 0x0f0003ffU;
+	/* ch 2..9: each exercises one distinct unsafe/inactive PMGR condition. */
+	ctx->dcs_ps_val[2] = 0x1400034fU; /* DCS clock-gated (ACTUAL=4) */
+	ctx->dcs_ps_val[3] = 0x1000030fU; /* DCS power-gated (ACTUAL=0) */
+	ctx->dcs_ps_val[4] = 0x140003ffU; /* AUTO_ENABLE with AUTO_STATE=4 */
+	ctx->amcc_ps_val[5] = 0x1400034fU; /* AMCC parent clock-gated */
+	ctx->dcs_ps_val[6] = 0x1f0003ffU | MCC_PMGR_RESET;
+	ctx->dcs_ps_val[7] = 0x1f0003ffU | MCC_PMGR_PS_RESET;
+	ctx->dcs_ps_val[8] = 0x1f0003ffU | MCC_PMGR_BUSY;
+	ctx->amcc_ps_val[9] = 0x1f0003ffU | MCC_PMGR_DEV_DISABLE;
+
+	kunit_activate_static_stub(test, apple_mcc_pmgr_readl,
+				   apple_mcc_test_pmgr_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+
+	KUNIT_EXPECT_EQ(test, apple_mcc_dcs_pg_enable(mcc, true), 2U);
+	KUNIT_EXPECT_GT(test, ctx->pmgr_reads, 0U);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x070a1100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[1], 0x070a1100U);
+	for (ch = 2; ch < mcc->nr_dcs_ctl; ch++) {
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[ch], 0U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[ch], 0U);
+	}
+
+	/*
+	 * Teardown on T6041 (remove/turn_off or direct restore) skips DCS_CTL
+	 * MMIO and PMGR polling completely, even when a channel is clock-gated
+	 * or active, and unconditionally clears dcs_pg_active.
+	 */
+	{
+		unsigned int pmgr_reads_before = ctx->pmgr_reads;
+
+		ctx->dcs_ps_val[1] = 0x1400034fU;
+		apple_mcc_turn_off(mcc);
+		KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+		KUNIT_EXPECT_EQ(test, ctx->pmgr_reads, pmgr_reads_before);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 1U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[1], 1U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[1], 1U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x070a1100U);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[1], 0x070a1100U);
+	}
+
+	/*
+	 * Rebind/kexec idempotency: active ch 0 already has BIT(12) set so
+	 * re-enable performs zero writes; inactive ch 1 is skipped with zero
+	 * DCS MMIO.
+	 */
+	KUNIT_EXPECT_EQ(test, apple_mcc_dcs_pg_enable(mcc, true), 1U);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 2U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[1], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[1], 1U);
+
+	/* Direct restore on T6041 also skips MMIO and clears dcs_pg_active. */
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 2U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+
+	/* If every channel is inactive at probe, dcs_pg_active stays false. */
+	ctx->dcs_ps_val[0] = 0x1400034fU;
+	ctx->dcs_ps_val[1] = 0x1400034fU;
+	ctx->dcs_ps_val[2] = 0x1400034fU;
+	KUNIT_EXPECT_EQ(test, apple_mcc_dcs_pg_enable(mcc, true), 0U);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+}
+
 static void apple_mcc_test_t8103_s2idle_slc(struct kunit *test)
 {
 #ifdef CONFIG_SUSPEND
@@ -1157,6 +1418,7 @@ static void apple_mcc_test_t8142_dcs_pg(struct kunit *test)
 
 	KUNIT_EXPECT_TRUE(test, apple_mcc_t8142_hw.ways_off);
 	KUNIT_EXPECT_TRUE(test, apple_mcc_t8142_hw.dcs_pg);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t8142_hw.dcs_pg_pmgr);
 	KUNIT_EXPECT_FALSE(test, apple_mcc_t8142_hw.retained);
 	KUNIT_EXPECT_FALSE(test, apple_mcc_t8142_hw.s2idle_slc_off);
 
@@ -1396,6 +1658,272 @@ static void apple_mcc_test_map_dcs_ctl(struct kunit *test)
 	dev->of_node = NULL;
 }
 
+static void apple_mcc_test_t6041_pm_and_ways(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	unsigned int saved_flags = pm_suspend_global_flags;
+	suspend_state_t saved_target = pm_suspend_target_state;
+#endif
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	unsigned int i, ch;
+
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->ways_off = apple_mcc_t6041_hw.ways_off;
+	mcc->dcs_pg_pmgr = apple_mcc_t6041_hw.dcs_pg_pmgr;
+	mcc->ways = 16;
+	mcc->nr_dcs_ctl = 4;
+	for (i = 0; i < mcc->nr_planes; i++) {
+		writel(16, mcc->planes[i] + MCC_CACHE_WAYS);
+		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 16) |
+		       FIELD_PREP(MCC_CACHE_TAGS_POWERED, 16),
+		       mcc->planes[i] + MCC_CACHE_POWER);
+	}
+	for (ch = 0; ch < mcc->nr_dcs_ctl; ch++) {
+		mcc->amcc_ps[ch] = (__force void __iomem *)&ctx->amcc_ps_val[ch];
+		mcc->dcs_ps[ch] = (__force void __iomem *)&ctx->dcs_ps_val[ch];
+		ctx->amcc_ps_val[ch] = 0x1f0003ffU;
+		ctx->dcs_ps_val[ch] = 0x1f0003ffU;
+		ctx->dcs_ctl_val[ch] = 0x070a0100U;
+	}
+
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+
+	KUNIT_ASSERT_EQ(test, apple_mcc_enable(mcc), 0);
+	mcc->enabled = true;
+	KUNIT_ASSERT_EQ(test, apple_mcc_dcs_pg_enable(mcc, true), 4U);
+
+#ifdef CONFIG_SUSPEND
+	/* s2idle keeps both SLC and DCS PG active with zero DCS MMIO. */
+	pm_suspend_global_flags = 0;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+
+	/*
+	 * Firmware deep sleep: flush SLC and power off ways without touching
+	 * DCS_CTL even when channels are clock-gated (t6041-sleep handles DCS
+	 * save/restore while memory domains are manual-active).
+	 */
+	ctx->dcs_ps_val[0] = 0x1400034fU;
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	KUNIT_EXPECT_TRUE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_CACHE_WAYS), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+
+	/*
+	 * All-planes way-count restore: plane 0 already matches mcc->ways,
+	 * while plane 2 reads 0. Resume must still restore every plane.
+	 */
+	writel(16, mcc->planes[0] + MCC_CACHE_WAYS);
+	writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 16) |
+	       FIELD_PREP(MCC_CACHE_TAGS_POWERED, 16),
+	       mcc->planes[0] + MCC_CACHE_POWER);
+	writel(16, mcc->planes[1] + MCC_CACHE_WAYS);
+	writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 16) |
+	       FIELD_PREP(MCC_CACHE_TAGS_POWERED, 16),
+	       mcc->planes[1] + MCC_CACHE_POWER);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_CACHE_WAYS), 16U);
+	/* No DCS_CTL writes from mcc resume on T6041 (t6041-sleep owns wake). */
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+
+	pm_suspend_global_flags = saved_flags;
+	pm_suspend_target_state = saved_target;
+#endif
+
+#ifdef CONFIG_HIBERNATION
+	kunit_activate_static_stub(test, apple_mcc_restored_cold,
+				   apple_mcc_test_restored_cold);
+	/* Cold hibernation restore checks all planes and respects PMGR guard. */
+	writel(0, mcc->planes[2] + MCC_CACHE_WAYS);
+	writel(0, mcc->planes[2] + MCC_CACHE_POWER);
+	ctx->dcs_ps_val[0] = 0x1400034fU;
+	ctx->dcs_ps_val[1] = 0x1f0003ffU;
+	for (ch = 0; ch < mcc->nr_dcs_ctl; ch++)
+		ctx->dcs_ctl_val[ch] = 0x070a0100U;
+	ctx->restored_cold = 1;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(mcc->planes[2] + MCC_CACHE_WAYS), 16U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x070a0100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[1], 0x070a1100U);
+#endif
+
+	/*
+	 * Shutdown and turn_off/boot_dma_lost on T6041 quiesce SLC without
+	 * touching DCS_CTL and clear dcs_pg_active cleanly.
+	 */
+	{
+		struct platform_device *pdev;
+		unsigned int reads_before = ctx->dcs_ctl_reads[1];
+		unsigned int writes_before = ctx->dcs_ctl_writes[1];
+
+		pdev = kunit_platform_device_alloc(test, "apple-mcc-t6041-sd",
+						   PLATFORM_DEVID_NONE);
+		KUNIT_ASSERT_NOT_NULL(test, pdev);
+		platform_set_drvdata(pdev, mcc);
+		apple_mcc_shutdown(pdev);
+		KUNIT_EXPECT_FALSE(test, mcc->enabled);
+		KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[1], reads_before);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[1], writes_before);
+		for (i = 0; i < mcc->nr_planes; i++)
+			KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+
+		/* Re-enable SLC + DCS tracking, then test boot_dma_lost teardown. */
+		KUNIT_ASSERT_EQ(test, apple_mcc_enable(mcc), 0);
+		mcc->enabled = true;
+		mcc->dcs_pg_active = true;
+		apple_mcc_boot_dma_lost(&mcc->boot_dma);
+		KUNIT_EXPECT_FALSE(test, mcc->enabled);
+		KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[1], reads_before);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[1], writes_before);
+		for (i = 0; i < mcc->nr_planes; i++)
+			KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+
+#ifdef CONFIG_HIBERNATION
+		/* Cold hibernation restore after boot_dma_lost touches neither SLC nor DCS. */
+		ctx->dcs_ctl_val[1] = 0x070a0100U;
+		ctx->restored_cold = 1;
+		KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+		KUNIT_EXPECT_FALSE(test, mcc->enabled);
+		KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_reads[1], reads_before);
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[1], writes_before);
+#endif
+	}
+}
+
+static void apple_mcc_test_flush_timeout_refuses_sleep(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	unsigned int saved_flags = pm_suspend_global_flags;
+	suspend_state_t saved_target = pm_suspend_target_state;
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	unsigned int i;
+
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->ways_off = apple_mcc_t6041_hw.ways_off;
+	mcc->ways = 16;
+	for (i = 0; i < mcc->nr_planes; i++) {
+		writel(16, mcc->planes[i] + MCC_CACHE_WAYS);
+		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 16) |
+		       FIELD_PREP(MCC_CACHE_TAGS_POWERED, 16),
+		       mcc->planes[i] + MCC_CACHE_POWER);
+	}
+	KUNIT_ASSERT_EQ(test, apple_mcc_enable(mcc), 0);
+	mcc->enabled = true;
+
+	/*
+	 * A flush timeout refuses deep sleep, leaves cache ways powered, and
+	 * re-enables allocation on every plane whose flush completed.
+	 */
+	ctx->stuck_flush_plane = 1;
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_EQ(test, readl(mcc->planes[0] + MCC_ALLOC_DISABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(mcc->planes[1] + MCC_ALLOC_DISABLE), 1U);
+	KUNIT_EXPECT_EQ(test, readl(mcc->planes[2] + MCC_ALLOC_DISABLE), 0U);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_CACHE_WAYS), 16U);
+
+	/* Once the stuck plane flushes cleanly, deep sleep proceeds. */
+	ctx->stuck_flush_plane = MCC_MAX_PLANES;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	KUNIT_EXPECT_TRUE(test, mcc->sleep_disabled);
+	for (i = 0; i < mcc->nr_planes; i++) {
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_CACHE_WAYS), 0U);
+	}
+
+	pm_suspend_global_flags = saved_flags;
+	pm_suspend_target_state = saved_target;
+#endif
+}
+
+static void apple_mcc_test_boot_dma_lost_flush_timeout(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	unsigned int saved_flags = pm_suspend_global_flags;
+	suspend_state_t saved_target = pm_suspend_target_state;
+#endif
+	struct apple_mcc_test *ctx = apple_mcc_test_alloc(test);
+	struct apple_mcc *mcc = &ctx->mcc;
+	unsigned int i;
+
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->ways_off = apple_mcc_t6041_hw.ways_off;
+	mcc->ways = 16;
+	for (i = 0; i < mcc->nr_planes; i++) {
+		writel(16, mcc->planes[i] + MCC_CACHE_WAYS);
+		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 16) |
+		       FIELD_PREP(MCC_CACHE_TAGS_POWERED, 16),
+		       mcc->planes[i] + MCC_CACHE_POWER);
+	}
+	KUNIT_ASSERT_EQ(test, apple_mcc_enable(mcc), 0);
+	mcc->enabled = true;
+
+	/*
+	 * A flush timeout on boot-DMA detach must still mark allocation
+	 * permanently off so a later sleep/wake or hibernation restore never
+	 * re-enables allocation with unowned boot DMA.
+	 */
+	ctx->stuck_flush_plane = 1;
+	apple_mcc_boot_dma_lost(&mcc->boot_dma);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+
+	ctx->stuck_flush_plane = MCC_MAX_PLANES;
+#ifdef CONFIG_SUSPEND
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+
+	pm_suspend_global_flags = saved_flags;
+	pm_suspend_target_state = saved_target;
+#endif
+
+#ifdef CONFIG_HIBERNATION
+	kunit_activate_static_stub(test, apple_mcc_restored_cold,
+				   apple_mcc_test_restored_cold);
+	ctx->restored_cold = 1;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	for (i = 0; i < mcc->nr_planes; i++)
+		KUNIT_EXPECT_EQ(test, readl(mcc->planes[i] + MCC_ALLOC_DISABLE), 1U);
+#endif
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -1414,6 +1942,11 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t6031_planes),
 	KUNIT_CASE(apple_mcc_test_t8103_rmw_restore),
 	KUNIT_CASE(apple_mcc_test_turn_off_and_boot_dma_lost),
+	KUNIT_CASE(apple_mcc_test_t6041_dcs_pg_binned_and_full),
+	KUNIT_CASE(apple_mcc_test_t6041_dcs_pg_inactive_skip),
+	KUNIT_CASE(apple_mcc_test_t6041_pm_and_ways),
+	KUNIT_CASE(apple_mcc_test_flush_timeout_refuses_sleep),
+	KUNIT_CASE(apple_mcc_test_boot_dma_lost_flush_timeout),
 	{}
 };
 
