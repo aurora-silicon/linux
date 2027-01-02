@@ -2776,10 +2776,10 @@ VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
 EXPORT_SYMBOL_IF_KUNIT(msr23_run);
 
 /*
- * On T6050 the ASE core domain does not always come back after a power-off, and
- * the job that needed it ends with an error. Why is not known. So let a job
- * switch it on once, and off again only for a system sleep, for unbind, or to
- * restart a core that failed.
+ * The MSR23 and MSR24 ASE cores do not always come back after power-off.
+ * On MSR23 a runtime resume between jobs can hang the entire machine.
+ * Keep the core on after the first job until sleep, unbind or a failed
+ * core needs a restart. The cause of the failed power-on is unknown.
  */
 static void msr23_hold(struct msr23 *m)
 {
@@ -3518,20 +3518,6 @@ static const struct apple_scaler_variant asc_kunit_fw_variant = {
 	.fw_fronted = true,
 };
 
-static const struct apple_scaler_variant asc_kunit_stay_on_variant = {
-	.hw_version = 24,
-	.num_reg = 10,
-	.msr20 = true,
-	.fw_fronted = true,
-	.stay_on = true,
-};
-
-void asc_kunit_stay_on(struct apple_scaler *asc)
-{
-	asc->variant = &asc_kunit_stay_on_variant;
-}
-EXPORT_SYMBOL_IF_KUNIT(asc_kunit_stay_on);
-
 struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 struct v4l2_m2m_dev *m2m_dev,
 					 bool fw_fronted, void __iomem *regs,
@@ -3856,6 +3842,7 @@ static const struct apple_scaler_variant apple_scaler_t8142 = {
 	.num_reg = 10,
 	.msr20 = true,
 	.fw_fronted = true,
+	.stay_on = true,
 	.fw_name = "apple/msr-t8142.bin",
 	.powerup = msr23_t8142_powerup,
 	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),
@@ -3912,6 +3899,22 @@ static const struct of_device_id asc_of_match[] = {
 	{ }
 };
 MODULE_DEVICE_TABLE(of, asc_of_match);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+bool asc_kunit_set_variant(struct apple_scaler *asc, const char *compatible)
+{
+	const struct of_device_id *id;
+
+	for (id = asc_of_match; id->data; id++) {
+		if (!strcmp(id->compatible, compatible)) {
+			asc->variant = id->data;
+			return true;
+		}
+	}
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_set_variant);
+#endif
 
 static struct platform_driver asc_driver = {
 	.probe = asc_probe,

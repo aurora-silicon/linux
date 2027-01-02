@@ -3566,13 +3566,21 @@ static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
 }
 
+static const char * const asc_stay_on_variants[] = {
+	"apple,t8142-scaler",
+	"apple,t6050-scaler",
+};
+
+KUNIT_ARRAY_PARAM(asc_stay_on, asc_stay_on_variants, NULL);
+
 /*
- * An engine that stays on (T6050): off until its first job, then on between jobs
+ * An engine that stays on: off until its first job, then on between jobs
  * however long the pause. A failed job, a system sleep and unbind turn it off,
  * and the next job turns it on again.
  */
 static void asc_test_msr23_stay_on(struct kunit *test)
 {
+	const char * const *compatible = test->param_value;
 	struct asc_test_obs obs = {};
 	struct asc_test_m2m_priv *priv;
 	struct v4l2_m2m_buffer *src_buf, *dst_buf;
@@ -3613,7 +3621,7 @@ static void asc_test_msr23_stay_on(struct kunit *test)
 	asc = asc_kunit_alloc_dev(dev, m2m, true, NULL, 0);
 	KUNIT_ASSERT_NOT_NULL(test, asc);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
-	asc_kunit_stay_on(asc);
+	KUNIT_ASSERT_TRUE(test, asc_kunit_set_variant(asc, *compatible));
 	KUNIT_ASSERT_NOT_NULL(test, asc_kunit_attach_msr23(asc));
 	asc_kunit_msr23_set_state(asc, true, false);
 	ctx = asc_kunit_alloc_ctx(asc, m2m_ctx);
@@ -5795,7 +5803,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_suspend_error_resumes_m2m),
 	KUNIT_CASE(asc_test_msr23_rpm_lifecycle),
 	KUNIT_CASE(asc_test_msr23_rpm_failure_and_sleep),
-	KUNIT_CASE(asc_test_msr23_stay_on),
+	KUNIT_CASE_PARAM(asc_test_msr23_stay_on, asc_stay_on_gen_params),
 	KUNIT_CASE(asc_test_ase_off_left),
 	KUNIT_CASE(asc_test_ase_min_off),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_ok, asc_prep_gen_params),
