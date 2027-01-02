@@ -654,7 +654,7 @@ struct SepData {
     /// A policy create or re-sign got result 0 in the open transaction.
     pnon_signed: Atomic<bool>,
     #[pin]
-    pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    pnon_owner: Mutex<pnon_dev::OwnerSlot>,
     #[pin]
     hibe_rx: Mutex<hibe::Exchange>,
     #[pin]
@@ -1182,7 +1182,7 @@ impl SepData {
                 pnon_open: Atomic::new(false),
                 pnon_txn: Atomic::new(pnon_dev::TxnState::Idle as u32),
                 pnon_signed: Atomic::new(false),
-                pnon_owner <- new_mutex!(None),
+                pnon_owner <- new_mutex!(pnon_dev::OwnerSlot::empty()),
                 hibe_rx <- new_mutex!(hibe::Exchange::new()),
                 hibe_wq <- new_condvar!("SepData::hibe_wq"),
                 hibernating: Atomic::new(false),

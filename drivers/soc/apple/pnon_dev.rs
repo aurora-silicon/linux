@@ -189,7 +189,8 @@ fn next_txn_state(cur: TxnState, signed: bool, op: u32, outcome: Outcome) -> (Tx
             {
                 (TxnState::Open, true)
             }
-            OP_RESET_LOCAL => (TxnState::Idle, false),
+            OP_RESET_LOCAL if result == 0 => (TxnState::Idle, false),
+            OP_RESET_LOCAL if cur != TxnState::Idle => (TxnState::Cleanup, false),
             OP_COMMIT_LOCAL if result == 0 => (TxnState::Idle, false),
             _ => (cur, signed),
         },
@@ -229,6 +230,90 @@ fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(w)
 }
 
+/// Stack-owned copy of an ACM context handle that is volatile-wiped on drop.
+#[repr(transparent)]
+struct WipeHandle([u8; SCRD_ACM_HANDLE_LEN]);
+
+impl WipeHandle {
+    fn from_array_ref(src: &[u8; SCRD_ACM_HANDLE_LEN]) -> Self {
+        Self(*src)
+    }
+
+    fn as_bytes(&self) -> &[u8; SCRD_ACM_HANDLE_LEN] {
+        &self.0
+    }
+}
+
+impl Drop for WipeHandle {
+    fn drop(&mut self) {
+        image::wipe(&mut self.0);
+    }
+}
+
+/// Always-initialized storage for the active `/dev/sep-pnon` ACM owner context
+/// handle. Every overwrite, take, and drop volatile-wipes `bytes` in place so
+/// handle material never lingers in `SepData` or uninitialized enum storage.
+pub(crate) struct OwnerSlot {
+    present: bool,
+    bytes: [u8; SCRD_ACM_HANDLE_LEN],
+}
+
+impl OwnerSlot {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            present: false,
+            bytes: [0u8; SCRD_ACM_HANDLE_LEN],
+        }
+    }
+
+    fn copy_handle(&self) -> Option<WipeHandle> {
+        self.present.then(|| WipeHandle::from_array_ref(&self.bytes))
+    }
+
+    fn store(&mut self, handle: &WipeHandle) {
+        image::wipe(&mut self.bytes);
+        self.bytes.copy_from_slice(handle.as_bytes());
+        self.present = true;
+    }
+
+    fn take(&mut self) -> Option<WipeHandle> {
+        let handle = self.copy_handle();
+        image::wipe(&mut self.bytes);
+        self.present = false;
+        handle
+    }
+}
+
+impl Drop for OwnerSlot {
+    fn drop(&mut self) {
+        image::wipe(&mut self.bytes);
+        self.present = false;
+    }
+}
+
+/// Applies transaction-state updates for a completed `/dev/sep-pnon` call and
+/// checks whether the enclave echoed the owner context handle in `reply`.
+/// When echoed, `reply` is volatile-wiped in place and the transaction state
+/// fails closed as [`Outcome::Malformed`] so callers cannot proceed on a
+/// withheld reply while an opened enclave transaction still gets reset on
+/// cleanup.
+fn finish_pnon_reply(
+    cur: TxnState,
+    signed: bool,
+    op: u32,
+    outcome: Outcome,
+    owner: Option<&[u8; SCRD_ACM_HANDLE_LEN]>,
+    reply: &mut [u8],
+) -> (TxnState, bool, bool) {
+    let echoed = owner.is_some_and(|handle| contains(reply, handle));
+    if echoed {
+        image::wipe(reply);
+    }
+    let effective_outcome = if echoed { Outcome::Malformed } else { outcome };
+    let (next_txn, next_signed) = next_txn_state(cur, signed, op, effective_outcome);
+    (next_txn, next_signed, echoed)
+}
+
 /// The scrd step the enclave expects on an owner context after its password
 /// was accepted, before a boot-policy request uses it.
 const SCRD_CMD_OWNER_SETTLE: u8 = 0x25;
@@ -238,42 +323,42 @@ impl SepData {
     fn pnon_user_call(&self, req: &mut [u8]) -> Result<(Kind, u32, KVec<u8>)> {
         let r = self.pnon_user_call_inner(req);
         // The context went to the enclave in the clear for this request.
-        req.fill(0);
+        image::wipe(req);
         r
     }
 
     fn pnon_user_call_inner(&self, req: &mut [u8]) -> Result<(Kind, u32, KVec<u8>)> {
         let op = user_op(req).ok_or(EPERM)?;
-        let owner = *self.pnon_owner.lock();
+        let owner = self.pnon_owner.lock().copy_handle();
         gate(op, req, self.pnon_state(owner.is_some()))?;
         if needs_owner(op) {
             let at = marker_place(op, req)?;
-            let handle = owner.ok_or(ENOKEY)?;
+            let handle = owner.as_ref().ok_or(ENOKEY)?.as_bytes();
             if !matches!(
-                self.scrd_command(&crate::scrd::scrd_context_externalize(&handle)),
+                self.scrd_command(&crate::scrd::scrd_context_externalize(handle)),
                 Some((0, _))
             ) {
                 return Err(EIO);
             }
-            req[at..at + SCRD_ACM_HANDLE_LEN].copy_from_slice(&handle);
+            req[at..at + SCRD_ACM_HANDLE_LEN].copy_from_slice(handle);
         } else if contains(req, &OWNER_MARKER) {
             return Err(EINVAL);
         }
-        let (outcome, reply) = self.pnon_call(req, true)?;
-        if let Some(handle) = owner {
-            if contains(&reply, &handle) {
-                dev_warn_ratelimited!(self.dev, "pnon: a reply held the owner context; withheld\n");
-                return Err(EIO);
-            }
-        }
-        let (next_txn, next_signed) = next_txn_state(
+        let (outcome, mut reply) = self.pnon_call(req, true)?;
+        let (next_txn, next_signed, echoed) = finish_pnon_reply(
             self.pnon_txn_state(),
             self.pnon_signed.load(Relaxed),
             op,
             outcome,
+            owner.as_ref().map(WipeHandle::as_bytes),
+            &mut reply,
         );
         self.set_pnon_txn(next_txn);
         self.pnon_signed.store(next_signed, Relaxed);
+        if echoed {
+            dev_warn_ratelimited!(self.dev, "pnon: a reply held the owner context; withheld\n");
+            return Err(EIO);
+        }
         let r = match outcome {
             Outcome::Reply { .. } => (Kind::Reply, reply.len() as u32, reply),
             Outcome::Refused(s) => (Kind::Refused, s, KVec::new()),
@@ -330,8 +415,14 @@ impl SepData {
     /// authorizes no key, so unlike a key operation's it does not stop
     /// /dev/sep-key.
     fn pnon_drop_owner(&self) {
-        if let Some(handle) = self.pnon_owner.lock().take() {
-            if self.delete_unlock_evaluation(&handle).is_err() {
+        // Every caller touching `pnon_owner` (`pnon_user_call_inner`,
+        // `pnon_owner_proof`, `pnon_release_trampoline`) is serialized by the
+        // non-concurrent `BioChardev::register` device lock, and `pnon_unbind`
+        // drains that registration before calling here. Release `pnon_owner`
+        // before the blocking `scrd` IPC.
+        let handle = self.pnon_owner.lock().take();
+        if let Some(handle) = handle.as_ref() {
+            if self.delete_unlock_evaluation(handle.as_bytes()).is_err() {
                 dev_warn_ratelimited!(self.dev, "pnon: could not delete the owner context\n");
             }
         }
@@ -400,7 +491,9 @@ impl SepData {
         if !self.scrd_ready() {
             return Err(ENODEV);
         }
-        let (ctx, _) = self.key_context_for(uid, None)?;
+        let (mut ctx_raw, _) = self.key_context_for(uid, None)?;
+        let ctx = WipeHandle::from_array_ref(&ctx_raw);
+        image::wipe(&mut ctx_raw);
         let built = (|| -> Result<SksRequest> {
             // Sized up front, so the buffer holding the password is never
             // reallocated and left behind unwiped.
@@ -409,7 +502,7 @@ impl SepData {
                 password.len(),
                 unlock.len(),
                 volume.len(),
-                ctx.len(),
+                ctx.as_bytes().len(),
             ];
             let size = 4 + 8 + 4 + blobs.iter().map(|n| 4 + n + 3).sum::<usize>();
             let mut body = image::Body::with_capacity(size)?;
@@ -420,7 +513,7 @@ impl SepData {
             body.put_blob(password)?;
             body.put_blob(unlock)?;
             body.put_blob(volume)?;
-            body.put_blob(&ctx)?;
+            body.put_blob(ctx.as_bytes())?;
             let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
             let len = self.sks_image_len(&img)?;
             let msg = crate::sks::encode_sks_unwrap_vek(self.sks_next_seq(), len).ok_or(EINVAL)?;
@@ -435,20 +528,20 @@ impl SepData {
             .map(|out| out.reply.status as i32);
         let settled = status == Some(0)
             && matches!(
-                self.scrd_command(&crate::scrd::scrd_verify_boot_policy(&ctx)),
+                self.scrd_command(&crate::scrd::scrd_verify_boot_policy(ctx.as_bytes())),
                 Some((0, _))
             )
             && (0..2).all(|_| {
                 matches!(
                     self.scrd_command(&crate::scrd::scrd_context_command(
                         SCRD_CMD_OWNER_SETTLE,
-                        &ctx
+                        ctx.as_bytes()
                     )),
                     Some((0, _))
                 )
             });
         if !settled {
-            if self.delete_unlock_evaluation(&ctx).is_err() {
+            if self.delete_unlock_evaluation(ctx.as_bytes()).is_err() {
                 dev_warn_ratelimited!(self.dev, "pnon: could not delete a refused owner context\n");
             }
             // No answer, or a step after an accepted password failed, is an
@@ -458,7 +551,7 @@ impl SepData {
                 _ => Err(EIO),
             };
         }
-        *self.pnon_owner.lock() = Some(ctx);
+        self.pnon_owner.lock().store(&ctx);
         Ok(0)
     }
 
@@ -873,6 +966,200 @@ mod tests {
                 ] {
                     assert_eq!(next_txn_state(cur, signed, op, outcome), (cur, signed));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn refused_reset_local_preserves_cleanup_state() {
+        let create_main = request(OP_CREATE_MAIN, 0x100);
+        let commit = request(OP_COMMIT_LOCAL, TXN_REQUEST_LEN);
+        let begin = request(OP_BEGIN_LOCAL, TXN_REQUEST_LEN);
+        let reset = request(OP_RESET_LOCAL, TXN_REQUEST_LEN);
+
+        // Nonzero enclave result on OP_RESET_LOCAL must not mark an active or
+        // cleanup-pending transaction Idle.
+        for (cur, signed) in [
+            (TxnState::Open, false),
+            (TxnState::Open, true),
+            (TxnState::Cleanup, false),
+        ] {
+            for result in [1u32, 0xffff_ffff] {
+                let (next_txn, next_signed) =
+                    next_txn_state(cur, signed, OP_RESET_LOCAL, Outcome::Reply { result });
+                assert_eq!((next_txn, next_signed), (TxnState::Cleanup, false));
+                let st = State {
+                    owner: true,
+                    txn: next_txn,
+                    signed: next_signed,
+                    stray: false,
+                };
+                assert_eq!(gate(OP_BEGIN_LOCAL, &begin, st), Err(EBUSY));
+                assert_eq!(gate(OP_CREATE_MAIN, &create_main, st), Err(EPERM));
+                assert_eq!(gate(OP_COMMIT_LOCAL, &commit, st), Err(EPERM));
+                assert_eq!(gate(OP_RESET_LOCAL, &reset, st), Ok(()));
+            }
+        }
+
+        // Idle stays Idle on nonzero reset result; confirmed result 0 clears Cleanup.
+        assert_eq!(
+            next_txn_state(
+                TxnState::Idle,
+                false,
+                OP_RESET_LOCAL,
+                Outcome::Reply { result: 1 }
+            ),
+            (TxnState::Idle, false)
+        );
+        assert_eq!(
+            next_txn_state(
+                TxnState::Cleanup,
+                false,
+                OP_RESET_LOCAL,
+                Outcome::Reply { result: 0 }
+            ),
+            (TxnState::Idle, false)
+        );
+    }
+
+    #[test]
+    fn echoed_owner_handle_wipes_reply_and_updates_txn_state_fail_closed() {
+        let handle = [0xa5u8; SCRD_ACM_HANDLE_LEN];
+
+        // OP_BEGIN_LOCAL returning result 0 with an echoed owner handle must
+        // wipe the reply and enter Cleanup (not stay Idle or become Open).
+        let mut reply = [0x11u8; 64];
+        reply[20..20 + SCRD_ACM_HANDLE_LEN].copy_from_slice(&handle);
+        assert_eq!(
+            finish_pnon_reply(
+                TxnState::Idle,
+                false,
+                OP_BEGIN_LOCAL,
+                Outcome::Reply { result: 0 },
+                Some(&handle),
+                &mut reply,
+            ),
+            (TxnState::Cleanup, false, true)
+        );
+        assert!(reply.iter().all(|&b| b == 0));
+
+        // Echoed handle in a policy creation reply must wipe the reply and
+        // must not authorize commit (signed stays false).
+        let mut reply = [0x22u8; 64];
+        reply[8..8 + SCRD_ACM_HANDLE_LEN].copy_from_slice(&handle);
+        assert_eq!(
+            finish_pnon_reply(
+                TxnState::Open,
+                false,
+                OP_CREATE_MAIN,
+                Outcome::Reply { result: 0 },
+                Some(&handle),
+                &mut reply,
+            ),
+            (TxnState::Open, false, true)
+        );
+        assert!(reply.iter().all(|&b| b == 0));
+
+        // Echoed handle on RESET or COMMIT fails closed to Cleanup and wipes.
+        for op in [OP_RESET_LOCAL, OP_COMMIT_LOCAL] {
+            let mut reply = [0x33u8; 64];
+            reply[0..SCRD_ACM_HANDLE_LEN].copy_from_slice(&handle);
+            assert_eq!(
+                finish_pnon_reply(
+                    TxnState::Open,
+                    true,
+                    op,
+                    Outcome::Reply { result: 0 },
+                    Some(&handle),
+                    &mut reply,
+                ),
+                (TxnState::Cleanup, false, true)
+            );
+            assert!(reply.iter().all(|&b| b == 0));
+        }
+
+        // Clean reply is left untouched and advances transaction state normally.
+        let mut clean = [0x44u8; 48];
+        assert_eq!(
+            finish_pnon_reply(
+                TxnState::Idle,
+                false,
+                OP_BEGIN_LOCAL,
+                Outcome::Reply { result: 0 },
+                Some(&handle),
+                &mut clean,
+            ),
+            (TxnState::Open, false, false)
+        );
+        assert!(clean.iter().all(|&b| b == 0x44));
+    }
+
+    #[test]
+    fn owner_handle_storage_and_guard_are_volatile_wiped() {
+        let secret = [
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed,
+            0xfe, 0xef,
+        ];
+        let other = [0x5au8; SCRD_ACM_HANDLE_LEN];
+        let mut slot = OwnerSlot::empty();
+        assert!(!slot.present);
+        assert_eq!(slot.bytes, [0u8; SCRD_ACM_HANDLE_LEN]);
+        assert!(slot.copy_handle().is_none());
+        assert!(slot.take().is_none());
+
+        {
+            let guard = WipeHandle::from_array_ref(&secret);
+            slot.store(&guard);
+            assert!(slot.present);
+            assert_eq!(slot.bytes, secret);
+            let copied = slot.copy_handle();
+            assert_eq!(copied.as_ref().map(WipeHandle::as_bytes), Some(&secret));
+        }
+
+        // Overwriting replaces the stored handle cleanly, and taking it zeros
+        // the always-initialized `bytes` buffer without any uninit storage.
+        {
+            let guard = WipeHandle::from_array_ref(&other);
+            slot.store(&guard);
+            assert_eq!(slot.bytes, other);
+        }
+        let taken = slot.take();
+        assert!(!slot.present);
+        assert_eq!(slot.bytes, [0u8; SCRD_ACM_HANDLE_LEN]);
+        assert!(slot.take().is_none());
+        assert_eq!(taken.as_ref().map(WipeHandle::as_bytes), Some(&other));
+        drop(taken);
+
+        // Dropping `WipeHandle` must volatile-wipe its transparent byte array.
+        let mut guard = core::mem::MaybeUninit::new(WipeHandle::from_array_ref(&other));
+        let guard_ptr = guard.as_mut_ptr();
+        // SAFETY: `guard_ptr` points to the initialized `WipeHandle` inside
+        // `MaybeUninit` (never dropped again); `.0` is a padding-free
+        // `[u8; SCRD_ACM_HANDLE_LEN]` explicitly zeroed by `WipeHandle::drop()`.
+        unsafe {
+            core::ptr::drop_in_place(guard_ptr);
+            let bytes_ptr = core::ptr::addr_of!((*guard_ptr).0).cast::<u8>();
+            for i in 0..SCRD_ACM_HANDLE_LEN {
+                assert_eq!(core::ptr::read_volatile(bytes_ptr.add(i)), 0);
+            }
+        }
+
+        // Dropping `OwnerSlot` itself must volatile-wipe `bytes` and clear
+        // `present`.
+        let mut dropped_slot = core::mem::MaybeUninit::new(OwnerSlot::empty());
+        let slot_ptr = dropped_slot.as_mut_ptr();
+        // SAFETY: `slot_ptr` points to the initialized `OwnerSlot` inside
+        // `MaybeUninit` (never dropped again); `OwnerSlot::drop()` explicitly
+        // zeroes the padding-free `bytes` array and clears `present`.
+        unsafe {
+            (*slot_ptr).store(&WipeHandle::from_array_ref(&secret));
+            core::ptr::drop_in_place(slot_ptr);
+            assert!(!core::ptr::read_volatile(core::ptr::addr_of!(
+                (*slot_ptr).present
+            )));
+            let bytes_ptr = core::ptr::addr_of!((*slot_ptr).bytes).cast::<u8>();
+            for i in 0..SCRD_ACM_HANDLE_LEN {
+                assert_eq!(core::ptr::read_volatile(bytes_ptr.add(i)), 0);
             }
         }
     }
