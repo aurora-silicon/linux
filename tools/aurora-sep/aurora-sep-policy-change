@@ -35,6 +35,7 @@ allowance file when it loads it, never lets it cover a delete or a shared
 root, and never adds the record to Linux's list. See XART-SAFETY.md.
 """
 
+import glob
 import hashlib
 import json
 import os
@@ -58,8 +59,16 @@ ROLLBACK = "/var/lib/aurora-rollback"
 HOST_FILES = (
     "/var/lib/aurora-sep-keybag.bin",
     "/var/lib/aurora-sep-refkey.bin",
+    "/var/lib/aurora-sep-refkey-v2.bin",
     "/var/lib/aurora-sep-host-state.bin",
+    "/var/lib/aurora-sep-touchid-lockout.bin",
     "/var/lib/aurora-sep-xart-owned.bin",
+    "/var/lib/aurora-sep-xart-policy-previous.bin",
+    # The enclave's fingerprint templates; the last is one file per Unix user.
+    "/var/lib/apple-sep-catacomb-master.bin",
+    "/var/lib/apple-sep-catacomb-owner.bin",
+    "/var/lib/apple-sep-catacomb-user.bin",
+    "/var/lib/apple-sep-catacomb-bag-*.bin",
 )
 FPRINT = "/var/lib/fprint"
 
@@ -251,6 +260,12 @@ def open_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
     return device, fd
 
 
+def copy_host_files(dest):
+    for pattern in HOST_FILES:
+        for path in sorted(glob.glob(pattern)):
+            shutil.copy2(path, dest)
+
+
 def backup(log):
     m = BASE.search(log)
     if not m:
@@ -275,9 +290,7 @@ def backup(log):
         f.write(first)
     with open(os.path.join(dest, "gigalocker.base"), "w") as f:
         f.write(f"{container} byte offset {base:#x}, {GL_SIZE:#x} bytes\n")
-    for path in HOST_FILES:
-        if os.path.exists(path):
-            shutil.copy2(path, dest)
+    copy_host_files(dest)
     if os.path.isdir(FPRINT):
         shutil.copytree(FPRINT, os.path.join(dest, "fprint"), symlinks=True)
     sums = []

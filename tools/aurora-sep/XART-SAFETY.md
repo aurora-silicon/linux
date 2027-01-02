@@ -209,7 +209,7 @@ boot:
   `--expect` there, and boot a kernel with the allowance code next.
 
 Either way it first copies the whole 6 MiB gigalocker extent, the driver's
-host files and `/var/lib/fprint` to
+host files with the fingerprint templates, and `/var/lib/fprint` to
 `/var/lib/aurora-rollback/sep-policy-change-<time>/` with `SHA256SUMS`, then
 writes `/var/lib/aurora-sep-xart-allow-once.bin`. At the next probe the
 driver empties that file before it uses it, so the allowance lasts one boot
